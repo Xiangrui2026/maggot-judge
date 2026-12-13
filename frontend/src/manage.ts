@@ -62,7 +62,7 @@ export class Manage implements OnDestroy{
    if(first||!this.exam||this.exam.state==='analyzing')this.exam=e;
    else this.exam.attempts=e.attempts;
    this.error='';
-   if(e.state==='analyzing'||(e.state==='published'&&this.tab===2))this.timer=window.setTimeout(()=>this.load(),e.state==='analyzing'?3600:12000)
+   if(e.state==='analyzing'||(e.state==='published'&&this.tab>=2))this.timer=window.setTimeout(()=>this.load(),e.state==='analyzing'?3600:12000)
   }catch(e){this.error=this.api.message(e)}finally{this.loading=false}
  }
  async shiku(){

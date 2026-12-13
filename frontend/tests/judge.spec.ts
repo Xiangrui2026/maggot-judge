@@ -14,6 +14,9 @@ test('public hall and mobile sign-in',async({page})=>{
  page.on("response",r=>{if(r.url().includes('/api/'))console.log(r.status(),r.url().split('?')[0])});
  const errors:string[]=[];page.on('pageerror',e=>{errors.push(e.message);console.log(e.message)});page.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,300))});
  await page.goto('/');await expect(page.locator('h1')).toHaveText('考试大厅');await expect(page.locator('section.empty, .tiles').first()).toBeVisible();
+ await expect(page.locator('.top-inner')).toHaveCSS('display','flex');
+ await expect(page.locator('.hero-art')).toHaveCSS('position','absolute');
+ await expect(page.locator('.hero-actions a')).toHaveCSS('background-color','rgb(34, 97, 233)');
  await shot(page,'hall');await page.setViewportSize({width:390,height:844});await width(page);await shot(page,'phone');
  await page.getByRole('link',{name:'我的考试'}).click();await expect(page.getByText('登录后查看我的考试')).toBeVisible();
  expect(errors).toEqual([])

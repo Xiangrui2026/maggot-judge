@@ -2,8 +2,8 @@
 @if(error){<section class="panel empty"><p>{{error}}</p><button nz-button (click)="load()">重新加载</button></section>}
 @else if(r;as s){<div class="page-head row between wrap"><div><h1>{{s.exam.settings.title}}</h1><p>{{s.submitted?'交卷于 '+stamp(s.submitted,true):'考试记录'}}</p></div><button nz-button (click)="load()" [nzLoading]="loading"><mj-i n="refresh"/>刷新</button></div>
 @if(s.state==='graded'){
-<section class="panel stats results"><div><span>考试总分</span><b>{{s.score}} <small>/ {{s.max}}</small></b></div>
-<div><span>客观题</span><b>{{s.objective}}</b></div><div><span>主观题</span><b>{{s.written|number:'1.0-2'}}</b></div><div><span>当前名次</span><b>#{{s.rank}}</b></div></section>
+<section class="panel stats results"><div><span>我的成绩</span><b>{{s.score}} <small>/ {{s.max}}</small></b></div>
+<div><span>客观题{{s.exam.settings.maximum?'原始分':''}}</span><b>{{s.objective}}</b></div><div><span>主观题{{s.exam.settings.maximum?'原始分':''}}</span><b>{{s.written|number:'1.0-2'}}</b></div><div><span>当前名次</span><b>#{{s.rank}}</b></div></section>
 <p class="hint">{{s.board?'本场公布匿名榜单。':'本场不公布榜单，仅本人可查看成绩和名次。'}}排名按已出分答卷计算，同分并列。{{!s.report?'逐题分析将在考试截止后显示。':''}}</p>
 @if(s.calculation;as calc){<section class="panel stack">
 <h2>分数折算 · 原始分 {{s.raw}} → {{calc.score}} 分</h2>

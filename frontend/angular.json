@@ -8,7 +8,7 @@
  "polyfills":["zone.js"],"browser":"src/main.ts","index":"src/index.html","outputPath":"dist/judge",
  "tsConfig":"tsconfig.json","styles":["ng-zorro-antd/ng-zorro-antd.variable.min.css","katex/dist/katex.min.css","src/styles.css"],
  "assets":[{"glob":"**/*","input":"public"},{"glob":"pdf.worker.min.mjs","input":"node_modules/pdfjs-dist/build","output":"pdf/"},{"glob":"**/*","input":"node_modules/pdfjs-dist/cmaps","output":"pdf/cmaps/"},{"glob":"**/*","input":"node_modules/pdfjs-dist/standard_fonts","output":"pdf/fonts/"}]},
- "configurations":{"production":{"outputHashing":"all","budgets":[{"type":"initial","maximumWarning":"1.9MB","maximumError":"2.6MB"}]},
+ "configurations":{"production":{"optimization":{"scripts":true,"styles":{"minify":true,"inlineCritical":false},"fonts":false},"outputHashing":"all","budgets":[{"type":"initial","maximumWarning":"1.9MB","maximumError":"2.6MB"}]},
  "development":{"optimization":false,"sourceMap":true}},"defaultConfiguration":"production"},
  "serve":{"builder":"@angular/build:dev-server","options":{"host":"127.0.0.1","proxyConfig":"proxy.conf.json","buildTarget":"judge:build:development"}}
  }}}}

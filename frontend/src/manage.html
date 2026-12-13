@@ -36,7 +36,7 @@
 }@else{
 @if(e.error){<nz-alert [nzType]="e.state==='failed'?'error':'warning'" nzShowIcon [nzMessage]="e.error" nzDescription="可以修改评分说明、更换文件后重新解析，或手动核对并修改题目。"/>}
 @if(!live){<div class="row wrap hint"><button nz-button (click)="tab=1;fix=true"><mj-i n="refresh"/>修改材料并重新解析</button><span>可更新逐题评分说明和 PDF。</span></div>}
-<nz-tabs [(nzSelectedIndex)]="tab" [nzAnimated]="false" (nzSelectedIndexChange)="live&&$event===2&&load()">
+<nz-tabs [(nzSelectedIndex)]="tab" [nzAnimated]="false" (nzSelectedIndexChange)="live&&$event>=2&&load()">
 <nz-tab [nzTitle]="'试题与评分 · '+e.questions.length"/>
 <nz-tab nzTitle="考试设置"/>
 @if(live){<nz-tab [nzTitle]="'答卷管理 · '+e.attempts.length"/><nz-tab nzTitle="成绩排名"/>}
@@ -59,10 +59,10 @@
 <tbody>@for(a of ranked.data;track a.id){<tr><td>{{a.rank}}</td><td>{{a.name}}</td><td><b>{{a.score}}</b></td><td>{{stamp(a.submitted,true)}}</td><td><a [routerLink]="['/review',a.id]">查看答卷</a></td></tr>}</tbody></nz-table></section>}
 @if(tab===2){
 <section class="panel stack">
-<div class="stats"><div><span>已参加</span><b>{{e.attempts.length}}</b></div><div><span>待复核或异常</span><b>{{pending}}</b></div><div><span>满分</span><b>{{total(e.questions)}}</b></div><div><span>考试时长</span><b>{{settings.minutes}} 分钟</b></div></div>
+<div class="stats"><div><span>已参加</span><b>{{e.attempts.length}}</b></div><div><span>待复核或异常</span><b>{{pending}}</b></div><div><span>满分</span><b>{{e.settings.maximum??total(e.questions)}}</b></div><div><span>考试时长</span><b>{{settings.minutes}} 分钟</b></div></div>
 <div class="row between wrap"><div class="search"><mj-i n="search"/><input nz-input type="search" placeholder="搜索考生" [(ngModel)]="query"/></div><div class="row"><nz-switch [(ngModel)]="pendingOnly"/>只看待处理 <button nz-button aria-label="刷新" (click)="load()"><mj-i n="refresh"/></button></div></div>
 <nz-table #attemptTable [nzData]="attempts" [nzHideOnSinglePage]="true" [nzScroll]="{x:'710px'}" nzSize="middle">
-<thead><tr><th>考生</th><th>方式</th><th>交卷时间</th><th>状态</th><th>客观题</th><th>总分</th><th>操作</th></tr></thead>
+<thead><tr><th>考生</th><th>方式</th><th>交卷时间</th><th>状态</th><th>客观题{{e.settings.maximum?'原始分':''}}</th><th>总分</th><th>操作</th></tr></thead>
 <tbody>@for(a of attemptTable.data;track a.id){<tr><td>{{a.name}}</td><td>{{a.imported?'扫描卷':'在线'}}</td><td>{{a.submitted?stamp(a.submitted):'—'}}</td><td><span class="badge" [attr.data-status]="statuses[a.state]">{{statuses[a.state]}}</span></td><td>{{a.objective??'—'}}</td><td>{{a.score??'—'}}</td><td>
 @if(a.state==='review'||a.state==='failed'||a.state==='graded'){<a [routerLink]="['/review',a.id]">{{a.state==='graded'?'查看':'复核'}}</a>}@else{—}
 @if(a.state==='failed'){ <button class="textbtn" [disabled]="busy" (click)="retry(a)">重试</button>}</td></tr>}</tbody></nz-table>

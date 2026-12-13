@@ -25,6 +25,6 @@
 @if(api.error()){<div class="notice" role="alert"><nz-alert nzType="error" nzShowIcon nzCloseable [nzMessage]="api.error()" (nzOnClose)="api.error.set('')"/></div>}
 @if(api.toast()){<div class="notice toast row" role="status"><mj-i n="ok"/>{{api.toast()}}</div>}
 <main class="shell"><router-outlet/></main>
-@if(!sitting){<footer class="shell row between wrap"><span>© 2026 Maggot Judge</span><div class="row"><a href="https://www.shitpool.click" target="_blank" rel="noopener">石库</a><a href="https://iam.shitpool.click/" target="_blank" rel="noopener">Maggot IAM</a><a href="https://github.com/Xiangrui2026/maggot-judge" target="_blank" rel="noopener" class="row"><mj-i n="github"/>GitHub</a></div></footer>}
+@if(!sitting){<footer class="shell row between wrap"><span>© 2026 Maggot Judge</span><div class="row wrap"><a href="https://github.com/Xiangrui2026/maggot-judge/blob/main/docs/guide.md" target="_blank" rel="noopener">使用说明</a><a href="https://www.shitpool.click" target="_blank" rel="noopener">石库</a><a href="https://iam.shitpool.click/" target="_blank" rel="noopener">Maggot IAM</a><a href="https://github.com/Xiangrui2026/maggot-judge" target="_blank" rel="noopener" class="row"><mj-i n="github"/>GitHub</a></div></footer>}
 <nz-modal [nzVisible]="api.expired()" nzTitle="登录已过期" [nzFooter]="null" [nzClosable]="false" [nzMaskClosable]="false">
 <ng-container *nzModalContent><p>请重新登录同一账号。服务器上已保存的答案会保留，考试仍按原时间截止。</p><a nz-button nzType="primary" [href]="api.login()">重新登录</a></ng-container></nz-modal>
