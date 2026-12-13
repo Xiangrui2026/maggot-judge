@@ -1,26 +1,131 @@
-<a routerLink="/" class="back"><mj-i n="back"/>考试大厅</a>
-@if(exam;as e){
-<section class="panel info-head"><div class="row wrap"><span class="badge" [attr.data-status]="phase(e.settings,now)">{{phase(e.settings,now)}}</span><span class="muted">{{e.settings.private?'内部考试':'公开考试'}} · {{e.author}}</span></div>
-<h1>{{e.settings.title}}</h1><p class="pre muted">{{e.settings.description}}</p>
-<div class="stats">
-<div><span>考试时长</span><b>{{e.settings.minutes}} 分钟</b></div>
-<div><span>总分</span><b>{{e.points}} 分</b></div><div><span>客观题</span><b>{{e.objective}} 道</b></div><div><span>主观题</span><b>{{e.written}} 道</b></div>
-</div></section>
-<div class="split"><section class="panel stack"><h2>考前说明</h2>
-<div class="rule"><mj-i n="alarm"/><div><h4>{{e.settings.pause?'允许暂停':'不允许暂停'}}</h4><p>离开页面不会停止计时。{{e.settings.pause?'暂停时不可查看试题，整场考试的截止时间不变。':''}}时限与截止时间以先到者为准。</p></div></div>
-<div class="rule"><mj-i n="cloud"/><div><h4>自动保存与收卷</h4><p>每个账号限作答一次。到时系统会自动收取已保存的内容。较长考试建议在可信设备上登录时勾选“信任此设备”。</p></div></div>
-@if(e.written){<div class="rule"><mj-i n="pdf"/><div><h4>上传主观题答题纸</h4><p>请标明题号，将所有页合并成一个未加密的 PDF，最多 50 页、20 MB。答题纸会交由配置的 AI 服务阅卷，并由教师复核，请勿填写无关个人信息。</p></div></div>}
-<div class="rule"><mj-i n="trophy"/><div><h4>{{e.settings.leaderboard?'公布成绩榜单':'不公布榜单'}}</h4><p>{{e.settings.leaderboard?'出分后，仅显示名次和成绩，其他考生的身份信息已隐藏。':'学生只能查看自己的成绩和名次。'}}</p></div></div></section>
-<aside class="panel stack fit"><h2>考试时间</h2><div class="dates"><div>开放 <b>{{stamp(e.settings.opens,true)}}</b></div><div>截止 <b>{{stamp(e.settings.closes,true)}}</b></div></div>
-@if(!api.user){<a nz-button nzType="primary" nzSize="large" [href]="api.login()">登录后参加</a>}
-@else if(e.attempt;as a){
-@if(a.state==='paused'||a.state==='running'){<a nz-button nzType="primary" nzSize="large" [routerLink]="['/sit',a.id]">继续考试</a>}
-@else{<a nz-button nzType="primary" nzSize="large" [routerLink]="['/results',e.id]">{{a.state==='graded'?'查看成绩':'查看阅卷进度'}}</a>}
-}@else if(phase(e.settings,now)==='进行中'){
-@if(now+e.settings.minutes*60>e.settings.closes){<nz-alert nzType="warning" nzMessage="距截止不足完整考试时长，请留意剩余时间。"/>}
-<button nz-button nzType="primary" nzSize="large" (click)="confirm=true">开始考试 <mj-i n="next"/></button>
-}@else{<button nz-button nzSize="large" disabled>{{phase(e.settings,now)}}</button>}
-</aside></div>
-<nz-modal [(nzVisible)]="confirm" nzTitle="确定开始考试？" nzOkText="开始计时" nzCancelText="返回" (nzOnCancel)="confirm=false" (nzOnOk)="start()" [nzOkLoading]="busy">
-<ng-container *nzModalContent>确认后立即计时，最多 {{e.settings.minutes}} 分钟，最晚于 {{stamp(e.settings.closes,true)}} 收卷。{{e.settings.pause?'可以在考试中暂停。':'本场考试不可暂停。'}}</ng-container></nz-modal>
-}@else if(error){<div class="panel empty"><h3>{{error}}</h3>@if(!api.user){<a nz-button nzType="primary" [href]="api.login()">登录查看内部考试</a>}</div>}@else{<nz-spin nzSimple class="spinner"/>}
+<a routerLink="/" class="back"><mj-i n="back" />考试大厅</a>
+@if (exam; as e) {
+  <section class="panel info-head">
+    <div class="row wrap">
+      <span class="badge" [attr.data-status]="phase(e.settings, now)">{{ phase(e.settings, now) }}</span
+      ><span class="muted">{{ e.settings.private ? '内部考试' : '公开考试' }} · {{ e.author }}</span>
+    </div>
+    <h1>{{ e.settings.title }}</h1>
+    <p class="pre muted">{{ e.settings.description }}</p>
+    <div class="stats">
+      <div>
+        <span>考试时长</span><b>{{ e.settings.minutes }} 分钟</b>
+      </div>
+      <div>
+        <span>总分</span><b>{{ e.points }} 分</b>
+      </div>
+      <div>
+        <span>客观题</span><b>{{ e.objective }} 道</b>
+      </div>
+      <div>
+        <span>主观题</span><b>{{ e.written }} 道</b>
+      </div>
+    </div>
+  </section>
+  <div class="split">
+    <section class="panel stack">
+      <h2>考前说明</h2>
+      <div class="rule">
+        <mj-i n="alarm" />
+        <div>
+          <h4>{{ e.settings.pause ? '允许暂停' : '不允许暂停' }}</h4>
+          <p>
+            离开页面不会停止计时。{{
+              e.settings.pause ? '暂停时不可查看试题，整场考试的截止时间不变。' : ''
+            }}时限与截止时间以先到者为准。
+          </p>
+        </div>
+      </div>
+      <div class="rule">
+        <mj-i n="cloud" />
+        <div>
+          <h4>自动保存与收卷</h4>
+          <p>
+            每个账号限作答一次。到时系统会自动收取已保存的内容。较长考试建议在可信设备上登录时勾选“信任此设备”。
+          </p>
+        </div>
+      </div>
+      @if (e.written) {
+        <div class="rule">
+          <mj-i n="pdf" />
+          <div>
+            <h4>上传主观题答题纸</h4>
+            <p>
+              请标明题号，将所有页合并成一个未加密的 PDF，最多 50 页、20 MB。答题纸会交由配置的 AI
+              服务阅卷，并由教师复核，请勿填写无关个人信息。
+            </p>
+          </div>
+        </div>
+      }
+      <div class="rule">
+        <mj-i n="trophy" />
+        <div>
+          <h4>{{ e.settings.leaderboard ? '公布成绩榜单' : '不公布榜单' }}</h4>
+          <p>
+            {{
+              e.settings.leaderboard
+                ? '出分后，仅显示名次和成绩，其他考生的身份信息已隐藏。'
+                : '学生只能查看自己的成绩和名次。'
+            }}
+          </p>
+        </div>
+      </div>
+    </section>
+    <aside class="panel stack fit">
+      <h2>考试时间</h2>
+      <div class="dates">
+        <div>
+          开放 <b>{{ stamp(e.settings.opens, true) }}</b>
+        </div>
+        <div>
+          截止 <b>{{ stamp(e.settings.closes, true) }}</b>
+        </div>
+      </div>
+      @if (!api.user) {
+        <a nz-button nzType="primary" nzSize="large" [href]="api.login()">登录后参加</a>
+      } @else if (e.attempt; as a) {
+        @if (a.state === 'paused' || a.state === 'running') {
+          <a nz-button nzType="primary" nzSize="large" [routerLink]="['/sit', a.id]">继续考试</a>
+        } @else {
+          <a nz-button nzType="primary" nzSize="large" [routerLink]="['/results', e.id]">{{
+            a.state === 'graded' ? '查看成绩' : '查看阅卷进度'
+          }}</a>
+        }
+      } @else if (phase(e.settings, now) === '进行中') {
+        @if (now + e.settings.minutes * 60 > e.settings.closes) {
+          <nz-alert nzType="warning" nzMessage="距截止不足完整考试时长，请留意剩余时间。" />
+        }
+        <button nz-button nzType="primary" nzSize="large" (click)="confirm = true">
+          开始考试 <mj-i n="next" />
+        </button>
+      } @else {
+        <button nz-button nzSize="large" disabled>{{ phase(e.settings, now) }}</button>
+      }
+    </aside>
+  </div>
+  <nz-modal
+    [(nzVisible)]="confirm"
+    nzTitle="确定开始考试？"
+    nzOkText="开始计时"
+    nzCancelText="返回"
+    (nzOnCancel)="confirm = false"
+    (nzOnOk)="start()"
+    [nzOkLoading]="busy"
+  >
+    <ng-container *nzModalContent
+      >确认后立即计时，最多 {{ e.settings.minutes }} 分钟，最晚于
+      {{ stamp(e.settings.closes, true) }} 收卷。{{
+        e.settings.pause ? '可以在考试中暂停。' : '本场考试不可暂停。'
+      }}</ng-container
+    ></nz-modal
+  >
+} @else if (error) {
+  <div class="panel empty">
+    <h3>{{ error }}</h3>
+    @if (!api.user) {
+      <a nz-button nzType="primary" [href]="api.login()">登录查看内部考试</a>
+    }
+  </div>
+} @else {
+  <nz-spin nzSimple class="spinner" />
+}

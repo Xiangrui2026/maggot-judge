@@ -1,10 +1,29 @@
-//! Small text-only PDF used for end-to-end smoke tests, never user data.
+//! Small synthetic PDF used for end-to-end smoke tests, never user data.
 pub fn pdf(lines: &[&str]) -> Vec<u8> {
     let text = lines
         .iter()
         .map(|l| format!("({l}) Tj 0 -42 Td\n"))
         .collect::<String>();
     let stream = format!("BT /F1 16 Tf 40 760 Td {text}ET");
+    document(&stream)
+}
+/// Source-only vector art and a ruled table. No bundled external resources.
+pub fn illustrated() -> Vec<u8> {
+    document(
+        r#"BT /F1 15 Tf 38 740 Td (1. Which shape has four sides?) Tj
+        0 -84 Td (A.) Tj 278 0 Td (B.) Tj
+        -278 -155 Td (2. Use the table below. Solve 2x = 6. Show your work.) Tj
+        70 -96 Td (Input) Tj 160 0 Td (Output) Tj
+        -160 -40 Td (x) Tj 160 0 Td (3) Tj ET
+        0.11 0.24 0.62 RG 2 w
+        85 607 m 140 708 l 195 607 l h S
+        380 607 101 101 re S
+        0.12 0.22 0.36 RG 1 w
+        76 350 341 80 re S
+        250 350 m 250 430 l S 76 390 m 417 390 l S"#,
+    )
+}
+fn document(stream: &str) -> Vec<u8> {
     let objects=[
   "<< /Type /Catalog /Pages 2 0 R >>".into(),
   "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
@@ -24,15 +43,9 @@ pub fn pdf(lines: &[&str]) -> Vec<u8> {
 }
 pub async fn smoke(s: &crate::App) -> crate::Result<()> {
     use crate::{check, domain::*, papers::images};
-    let paper = images(
-        s,
-        &pdf(&[
-            "1. Single choice [2 points]: How much is 2+2?",
-            "A. 3        B. 4        C. 5",
-            "2. Written [5 points]: Solve 2x = 6. Show your work.",
-        ]),
-    )
-    .await?;
+    let (paper, words) = crate::papers::render(s, &illustrated(), true).await?;
+    let layout = crate::layout::detect(&paper, &words)?;
+    check(layout.regions.len() >= 3, "原卷版面检测失败")?;
     let key = images(
         s,
         &pdf(&[
@@ -46,23 +59,68 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         &pdf(&["1. My answer: B", "2. Divide both sides by 2. x = 6/2 = 3."]),
     )
     .await?;
-    let q = s
+    let mut q = s
         .vault
         .analysis(&s.db)
         .await?
-        .analyze(&paper, &key, "第 1 题 2 分，第 2 题 5 分")
+        .analyze(crate::ai::AnalysisInput {
+            paper: &paper,
+            key: &key,
+            scoring: "第 1 题 2 分，第 2 题 5 分",
+            note: "第 1 题的两个选项都是图片，按从左到右保留两张图。第 2 题表格抄录为 Markdown 表格并用原表插图备查。保留原英文。",
+            system: crate::prompts::DEFAULT,
+            layout: &layout,
+        })
         .await?;
+    crate::layout::reconcile(&mut q, &layout, paper.len())?;
+    let assets = crate::figures::materialize(&paper, &mut q)?;
     validate_questions(&q)?;
     check(
         q.len() == 2 && q[0].correct == ["B"] && q[1].written(),
         "解析未通过",
     )?;
-    println!("Analysis OK");
+    check(
+        q[0].options.len() == 2
+            && q[0].options.iter().all(|s| s.contains("[[图"))
+            && q[0].figures.len() >= 2
+            && q[1].text.contains('|')
+            && !q[1].figures.is_empty(),
+        "图表未完整提取",
+    )?;
+    println!(
+        "Analysis, option images and table OK ({} crops)",
+        assets.len()
+    );
     let ans = s.vault.recognition(&s.db).await?.read(&q, &sheet).await?;
     check(objective(&q, &ans)? == 200, "识别未通过")?;
     println!("Recognition OK");
-    let marks = s.vault.grading(&s.db).await?.grade(&q, &sheet).await?;
+    let mut labels = vec![];
+    let mut pixels = vec![];
+    for (idx, f) in q[1].figures.iter().enumerate() {
+        labels.push(format!("第 2 题 [[图{}]]", idx + 1));
+        pixels.push(assets.iter().find(|(v, _)| v.id == f.id).unwrap().1.clone());
+    }
+    let marks = s
+        .vault
+        .grading(&s.db)
+        .await?
+        .grade(&q, &sheet, (&labels, &pixels))
+        .await?;
     check(subjective(&q, &marks)? == 500, "评分未通过")?;
     println!("Grading OK");
+    let settings=serde_json::from_value::<Settings>(serde_json::json!({
+        "title":"Synthetic","opens":1,"closes":2,"minutes":1,"private":false,"pause":false,
+        "leaderboard":false,"rules":"第 1 题原始分乘以 2，第 2 题原始分乘以 3，两项相加。","maximum":19
+    })).unwrap();
+    let (_, _, rows) = breakdown(&q, &ans, &marks)?;
+    let result = s
+        .vault
+        .calculator(&s.db)
+        .await?
+        .calculate(&settings, &rows)
+        .await?;
+    result.validate(&settings)?;
+    check(cents(result.score) == 1900, "折算未通过")?;
+    println!("Markdown conversion OK");
     Ok(())
 }

@@ -170,8 +170,31 @@ pub async fn validate(s: &App, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub async fn images(s: &App, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    Ok(render(s, bytes, false).await?.0)
+}
+// TSV provides word rectangles only for local layout detection. Its raw text is
+// never sent to another service, and missing text on scanned sheets is normal.
+pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>, String)> {
     let _permit = s.rendering.acquire().await.unwrap();
     let (dir, n) = files(bytes).await?;
+    let path = dir.path().join("words.tsv");
+    let words = if layout
+        && run(
+            "pdftotext",
+            &["-tsv", "-enc", "UTF-8", "doc.pdf", "words.tsv"],
+            dir.path(),
+            25,
+        )
+        .await
+        .is_ok()
+        && tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|v| v.len() <= 16 * 1024 * 1024)
+    {
+        tokio::fs::read_to_string(path).await.unwrap_or_default()
+    } else {
+        String::new()
+    };
     run(
         "pdftoppm",
         &[
@@ -210,5 +233,5 @@ pub async fn images(s: &App, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         check(size <= 30 * 1024 * 1024, "图片总量过大，请压缩 PDF 后重试")?;
         out.push(b)
     }
-    Ok(out)
+    Ok((out, words))
 }

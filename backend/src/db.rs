@@ -32,6 +32,7 @@ pub struct Exam {
     pub state: String,
     pub created: i64,
     pub version: i64,
+    pub prompt_revision: i64,
     pub paper_source: String,
     pub key_source: String,
     pub error: Option<String>,
@@ -158,8 +159,11 @@ pub async fn enqueue(c: &mut SqliteConnection, exam: &str, target: &str) -> Resu
     sqlx::query("INSERT INTO jobs(exam,target) VALUES(?,?)")
         .bind(exam)
         .bind(target)
-        .execute(c)
+        .execute(&mut *c)
         .await?;
+    if exam == target {
+        prompts::pin(c, exam).await?;
+    }
     Ok(())
 }
 pub async fn put_pdf(c: &mut SqliteConnection, exam: &str, slot: &str, pdf: &[u8]) -> Result<()> {

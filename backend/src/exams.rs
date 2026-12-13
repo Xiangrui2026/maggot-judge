@@ -85,6 +85,13 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
             .await?;
     let mut out = e.summary();
     out["settings"] = json!(e.settings);
+    out["promptRevision"] = json!(e.prompt_revision);
+    out["pageCount"] = json!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_pages WHERE exam=?")
+            .bind(&id)
+            .fetch_one(&mut *c)
+            .await?
+    );
     out["paper"] = json!(e.paper_source);
     out["key"] = json!(e.key_source);
     out["error"] = json!(e.error);
@@ -143,6 +150,10 @@ pub async fn save(
     }
     v.settings.clean()?;
     check(e.state != "analyzing", "正在解析试卷")?;
+    check(
+        v.settings.scoring == e.settings.scoring && v.settings.parse_note == e.settings.parse_note,
+        "逐题评分说明或本卷解析提示有改动，请点击「按当前设置重新解析」让修改生效",
+    )?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE exam=?")
         .bind(&id)
         .fetch_one(&mut *tx)
@@ -171,6 +182,7 @@ pub async fn save(
         }
         if let Some(qs) = &v.questions {
             validate_questions(qs)?;
+            figures::link(&mut tx, &e, qs).await?;
             set_questions(&mut tx, &id, qs).await?
         }
         if v.publish {
@@ -233,12 +245,37 @@ pub async fn retry(
         matches!(e.state.as_str(), "failed" | "draft") && e.version == v.version,
         "请刷新并使用未发布的最新草稿",
     )?;
+    let keep: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=?)")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Use temporary document slots so that a bad new PDF or model outage
+    // cannot erase a teacher's previous manual work or mismatch its figures.
+    enqueue(&mut tx, &id, &id).await?;
+    if keep {
+        sqlx::query("UPDATE jobs SET previous_draft=? WHERE target=?")
+            .bind(Data(json!({"settings":e.settings,"paper":e.paper_source,"key":e.key_source,"prompt":e.prompt_revision})))
+            .bind(&id).execute(&mut *tx).await?;
+    } else if files.contains_key("paper") {
+        sqlx::query("DELETE FROM paper_pages WHERE exam=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM figures WHERE exam=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
     for (name, bytes) in &files {
-        put_pdf(&mut tx, &id, name, bytes).await?
+        let slot = if keep {
+            format!("new-{name}")
+        } else {
+            name.clone()
+        };
+        put_pdf(&mut tx, &id, &slot, bytes).await?
     }
     sqlx::query("UPDATE exams SET state='analyzing',settings=?,paper_source=?,key_source=?,error=NULL,version=version+1 WHERE id=?")
  .bind(Data(v.settings)).bind(if files.contains_key("paper"){"上传的 PDF"}else{&e.paper_source}).bind(if files.contains_key("key"){"上传的 PDF"}else{&e.key_source}).bind(&id).execute(&mut *tx).await?;
-    enqueue(&mut tx, &id, &id).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -248,4 +285,40 @@ pub async fn bank(State(s): State<App>, u: User) -> Reply {
     Ok(Json(
         json!({"items":rows.into_iter().map(|(id,title,n,q)|json!({"exam":id,"title":title,"number":n,"question":q})).collect::<Vec<_>>()}),
     ))
+}
+
+/// Reuse original materials without changing any live exam or student records.
+pub async fn duplicate(State(s): State<App>, u: User, Path(source): Path<String>) -> Reply {
+    u.require_teacher()?;
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &source).await?;
+    e.manage(&u)?;
+    check(e.state == "published", "只可基于已发布试卷创建副本")?;
+    let mut settings = e.settings.0.clone();
+    settings.title = format!(
+        "{} · 副本",
+        settings.title.chars().take(92).collect::<String>()
+    );
+    settings.opens = now() / 60 * 60;
+    settings.closes = settings.opens + 7 * 86400;
+    settings.precheck = true;
+    settings.invites.clear();
+    settings.reports_early = false;
+    let target = id();
+    sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source,prompt_revision)
+     VALUES(?,?,?,?,'draft',?,?,?,?)").bind(&target).bind(u.sub).bind(u.name).bind(Data(settings)).bind(now()).bind(&e.paper_source).bind(&e.key_source).bind(e.prompt_revision).execute(&mut *tx).await?;
+    for sql in [
+        "INSERT INTO documents SELECT ?,slot,pdf FROM documents WHERE exam=? AND slot IN ('paper','key')",
+        "INSERT INTO questions SELECT ?,number,item FROM questions WHERE exam=?",
+        "INSERT INTO paper_pages SELECT ?,page,jpeg FROM paper_pages WHERE exam=?",
+        "INSERT INTO figures SELECT ?,id,page,rect,jpeg,1 FROM figures WHERE exam=? AND linked=1",
+    ] {
+        sqlx::query(sql)
+            .bind(&target)
+            .bind(&source)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"id":target})))
 }

@@ -1,5 +1,25 @@
-<div class="pdfbar row wrap"><strong>{{title}}</strong>
-<div class="row gap4"><button class="icon" [disabled]="num<=1" (click)="show(num-1)" aria-label="上一页"><mj-i n="back"/></button><span>{{num}} / {{pages||'—'}}</span><button class="icon" [disabled]="num>=pages" (click)="show(num+1)" aria-label="下一页"><mj-i n="right"/></button></div>
-<div class="row gap4"><button class="icon" (click)="scale=scale-0.25" [disabled]="scale<=1" aria-label="缩小"><mj-i n="zoomOut"/></button><button class="icon" (click)="scale=scale+0.25" [disabled]="scale>=3" aria-label="放大"><mj-i n="zoomIn"/></button>
-<a [href]="src" class="icon" download aria-label="下载 PDF"><mj-i n="download"/></a></div></div>
-<div class="pdfbody">@if(state){<p class="muted center">{{state}}</p>}<canvas #canvas [hidden]="state" [style.width.%]="scale*100"></canvas></div>
+<div class="pdfbar row wrap">
+  <strong>{{ title }}</strong>
+  <div class="row gap4">
+    <button class="icon" [disabled]="num <= 1" (click)="show(num - 1)" aria-label="上一页">
+      <mj-i n="back" /></button
+    ><span>{{ num }} / {{ pages || '—' }}</span
+    ><button class="icon" [disabled]="num >= pages" (click)="show(num + 1)" aria-label="下一页">
+      <mj-i n="right" />
+    </button>
+  </div>
+  <div class="row gap4">
+    <button class="icon" (click)="scale = scale - 0.25" [disabled]="scale <= 1" aria-label="缩小">
+      <mj-i n="zoomOut" /></button
+    ><button class="icon" (click)="scale = scale + 0.25" [disabled]="scale >= 3" aria-label="放大">
+      <mj-i n="zoomIn" />
+    </button>
+    <a [href]="src" class="icon" download aria-label="下载 PDF"><mj-i n="download" /></a>
+  </div>
+</div>
+<div class="pdfbody">
+  @if (state) {
+    <p class="muted center">{{ state }}</p>
+  }
+  <canvas #canvas [hidden]="state" [style.width.%]="scale * 100"></canvas>
+</div>

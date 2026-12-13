@@ -1,6 +1,6 @@
 [package]
 name = "maggot-judge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 
@@ -19,6 +19,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["macros","json","postgres","sqlite","runtime-tokio","migrate"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros","rt-multi-thread","net","fs","process","signal","time","sync"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 tower = {version = "0.5", features = ["util"]}

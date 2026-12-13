@@ -1,36 +1,186 @@
-@if(error){<div class="panel empty"><p>{{error}}</p><a routerLink="/manage">返回管理</a></div>}
-@else if(a;as v){
-<a class="back" [routerLink]="['/manage',v.exam.id]"><mj-i n="back"/>{{v.exam.settings.title}}</a>
-<div class="page-head row between wrap"><div><h1>复核答卷 · {{v.name}}</h1><p>{{v.imported?'扫描卷 · 请逐项核对识别结果':'在线答卷 · 客观题自动计分，可注明理由后修正'}}</p></div>
-<span class="digits">原始分 {{points}} / {{total(v.questions)}}</span></div>
-@if(v.error){<nz-alert nzType="warning" nzShowIcon [nzMessage]="v.error+'，请对照原卷手工评分。'"/>}
-@if(v.history?.length){<details class="panel compact"><summary>历次复核 · {{v.history?.length}} 次</summary>
-@for(h of v.history;track $index){<details class="note"><summary>{{stamp(h.time,true)}} · 登记 {{h.score}} 分</summary>
-@for(q of v.questions;track $index;let i=$index){<p>第 {{i+1}} 题 · {{h.marks[i+1]?.points??machine(q,h.answers[i+1])}} 分 · {{h.marks[i+1]?.comment||'按机器规则计分'}}</p>}
-@if(h.calculation){<p>{{h.calculation.explanation}}</p>}</details>}</details>}
-<div class="review-grid">
-@if(v.hasSheet){<aside class="panel pdf-side fit sticky"><mj-pdf [src]="'/api/exams/'+v.exam.id+'/files/'+v.id" title="答题纸"/></aside>}
-@else{<div class="panel fit"><nz-alert nzType="warning" nzMessage="该考生截止前未上传答题纸，请核对并确认主观题得分。"/></div>}
-<div class="stack">
-@for(q of v.questions;track $index;let i=$index){
-<section class="panel stack"><div class="row between"><b>第 {{i+1}} 题 · {{kinds[q.kind]}}</b><span class="muted">{{q.points}} 分</span></div>
-<div class="pre" [mjMath]="q.text"></div>
-@if(q.kind==='written'){
-<details><summary>参考答案与评分标准</summary><div class="note pre" [mjMath]="q.rubric"></div></details>
-@if(v.proposed?.[i+1];as m){<div class="note"><b><mj-i n="ai"/> AI 建议 {{m.points}} 分</b><p class="pre">{{m.comment}}</p></div>}
-<label class="row">确认得分 <nz-input-number [(ngModel)]="marks[i+1].points" (ngModelChange)="schedule()" [nzMin]="0" [nzMax]="q.points" [nzPrecision]="2"/> / {{q.points}}</label>
-<label>学生可见评语<textarea nz-input rows="3" [(ngModel)]="marks[i+1].comment" (ngModelChange)="schedule()" placeholder="填写反馈"></textarea></label>
-}@else{
-<div class="row wrap"><span>{{v.imported?'识别结果':'学生选择'}}</span>@for(opt of q.options;track $index;let j=$index){<button [title]="opt" class="letter" [attr.aria-pressed]="!!v.answers[i+1]?.includes(letter(j))" (click)="choose(q,i+1,letter(j))" [disabled]="!v.imported">{{letter(j)}}</button>}
-@if(!v.answers[i+1]?.length){<span class="muted">未作答</span>}</div><span class="small muted">正确答案 {{q.correct.join('、')}} · 规则得分 {{machine(q,v.answers[i+1])}}</span>
-<label class="row">确认得分 <nz-input-number [(ngModel)]="marks[i+1].points" [nzMin]="0" [nzMax]="q.points" [nzPrecision]="2" (ngModelChange)="schedule()"/> / {{q.points}}</label>
-<label>本题分析与改分说明<textarea nz-input rows="3" [(ngModel)]="marks[i+1].comment" (ngModelChange)="schedule()"></textarea></label>
+@if (error) {
+  <div class="panel empty">
+    <p>{{ error }}</p>
+    <a routerLink="/manage">返回管理</a>
+  </div>
+} @else if (a; as v) {
+  <a class="back" [routerLink]="['/manage', v.exam.id]"><mj-i n="back" />{{ v.exam.settings.title }}</a>
+  <div class="page-head row between wrap">
+    <div>
+      <h1>复核答卷 · {{ v.name }}</h1>
+      <p>{{ v.imported ? '扫描卷 · 请逐项核对识别结果' : '在线答卷 · 客观题自动计分，可注明理由后修正' }}</p>
+    </div>
+    <span class="digits">原始分 {{ points }} / {{ total(v.questions) }}</span>
+  </div>
+  @if (v.error) {
+    <nz-alert nzType="warning" nzShowIcon [nzMessage]="v.error + '，请对照原卷手工评分。'" />
+  }
+  @if (v.history?.length) {
+    <details class="panel compact">
+      <summary>历次复核 · {{ v.history?.length }} 次</summary>
+      @for (h of v.history; track $index) {
+        <details class="note">
+          <summary>{{ stamp(h.time, true) }} · 登记 {{ h.score }} 分</summary>
+          @for (q of v.questions; track $index; let i = $index) {
+            <p>第 {{ i + 1 }} 题 · {{ h.marks[i + 1]?.points ?? machine(q, h.answers[i + 1]) }} 分</p>
+            <mj-view [value]="h.marks[i + 1]?.comment || '按机器规则计分'" />
+          }
+          @if (h.calculation) {
+            <p>{{ h.calculation.explanation }}</p>
+          }
+        </details>
+      }
+    </details>
+  }
+  <div class="review-grid">
+    @if (v.hasSheet) {
+      <aside class="panel pdf-side fit sticky">
+        <mj-pdf [src]="'/api/exams/' + v.exam.id + '/files/' + v.id" title="答题纸" />
+      </aside>
+    } @else {
+      <div class="panel fit">
+        @if (expectsSheet) {
+          <nz-alert nzType="warning" nzMessage="该考生截止前未上传答题纸，请核对并确认主观题得分。" />
+        } @else {
+          <mj-pdf [src]="'/api/exams/' + v.exam.id + '/files/paper'" title="试题原卷" />
+        }
+      </div>
+    }
+    <div class="stack">
+      @for (q of v.questions; track $index; let i = $index) {
+        <section class="panel stack">
+          <div class="row between">
+            <b>第 {{ i + 1 }} 题 · {{ kinds[q.kind] }}</b
+            ><span class="muted">{{ q.points }} 分</span>
+          </div>
+          <mj-view [value]="q.text" [figures]="q.figures" [exam]="v.exam.id" />
+          @if (q.kind === 'written') {
+            <details>
+              <summary>参考答案与评分标准</summary>
+              <mj-view class="note" [value]="q.rubric" />
+            </details>
+            @if (v.proposed?.[i + 1]; as m) {
+              <div class="note">
+                <b><mj-i n="ai" /> AI 建议 {{ m.points }} 分</b><mj-view [value]="m.comment" />
+              </div>
+            }
+            <label class="row"
+              >确认得分
+              <nz-input-number
+                [(ngModel)]="marks[i + 1].points"
+                (ngModelChange)="schedule()"
+                [nzMin]="0"
+                [nzMax]="q.points"
+                [nzPrecision]="2"
+              />
+              / {{ q.points }}</label
+            >
+            <mj-rich
+              label="学生可见评语"
+              [value]="marks[i + 1].comment"
+              (valueChange)="marks[i + 1].comment = $event; schedule()"
+              placeholder="填写反馈"
+            />
+          } @else {
+            <details>
+              <summary>查看选项</summary>
+              @for (opt of q.options; track $index) {
+                <div class="report-option">
+                  <b>{{ letter($index) }}.</b
+                  ><mj-view [value]="opt" [figures]="q.figures" [exam]="v.exam.id" />
+                </div>
+              }
+            </details>
+            <div class="row wrap">
+              <span>{{ v.imported ? '识别结果' : '学生选择' }}</span>
+              @for (opt of q.options; track $index; let j = $index) {
+                <button
+                  [title]="opt"
+                  class="letter"
+                  [attr.aria-pressed]="!!v.answers[i + 1]?.includes(letter(j))"
+                  (click)="choose(q, i + 1, letter(j))"
+                  [disabled]="!v.imported"
+                >
+                  {{ letter(j) }}
+                </button>
+              }
+              @if (!v.answers[i + 1]?.length) {
+                <span class="muted">未作答</span>
+              }
+            </div>
+            <span class="small muted"
+              >正确答案 {{ q.correct.join('、') }} · 规则得分 {{ machine(q, v.answers[i + 1]) }}</span
+            >
+            <label class="row"
+              >确认得分
+              <nz-input-number
+                [(ngModel)]="marks[i + 1].points"
+                [nzMin]="0"
+                [nzMax]="q.points"
+                [nzPrecision]="2"
+                (ngModelChange)="schedule()"
+              />
+              / {{ q.points }}</label
+            >
+            <mj-rich
+              label="本题分析与改分说明"
+              [value]="marks[i + 1].comment"
+              (valueChange)="marks[i + 1].comment = $event; schedule()"
+            />
+          }
+        </section>
+      }
+      @if (v.rules) {
+        <section class="panel stack">
+          <h2>成绩折算</h2>
+          <mj-view class="note" [value]="v.rules" />
+          @if (calc; as c) {
+            @for (p of c.parts; track $index) {
+              <div class="row between">
+                <span>{{ p.label }}</span
+                ><b>{{ p.points }} 分</b>
+              </div>
+            }
+            <p class="pre">{{ c.explanation }}</p>
+          } @else {
+            <span>{{ busy ? '正在核算…' : '待重新核算' }}</span>
+          }
+        </section>
+      }
+    </div>
+  </div>
+  <div class="editor-footer row wrap">
+    @if (issue) {
+      <span class="danger">{{ issue }}</span>
+    }
+    <b
+      >原始分 {{ points }}
+      @if (v.rules) {
+        · 折算分 {{ calc?.score ?? '待核算' }}
+      }</b
+    ><button
+      nz-button
+      nzType="primary"
+      [disabled]="v.state === 'queued'"
+      [nzLoading]="busy"
+      (click)="preview(true)"
+    >
+      确认并登记成绩
+    </button>
+  </div>
+  <nz-modal
+    [(nzVisible)]="confirm"
+    nzTitle="确认登记成绩？"
+    (nzOnOk)="save()"
+    [nzOkLoading]="busy"
+    (nzOnCancel)="confirm = false"
+    ><ng-container *nzModalContent
+      >本次将登记 {{ calc?.score ?? points }} 分，考生可立即查分。请确认已复核所有识别结果和建议分数。
+      @if (calc) {
+        <div class="note pre">{{ calc.explanation }}</div>
+      }
+    </ng-container></nz-modal
+  >
+} @else {
+  <nz-spin nzSimple class="spinner" />
 }
-</section>}
-@if(v.rules){<section class="panel stack"><h2>成绩折算</h2><div class="pre note">{{v.rules}}</div>
-@if(calc;as c){@for(p of c.parts;track $index){<div class="row between"><span>{{p.label}}</span><b>{{p.points}} 分</b></div>}<p class="pre">{{c.explanation}}</p>}
-@else{<span>{{busy?'正在核算…':'待重新核算'}}</span>}</section>}
-</div></div>
-<div class="editor-footer row wrap">@if(issue){<span class="danger">{{issue}}</span>}<b>原始分 {{points}} @if(v.rules){ · 折算分 {{calc?.score??'待核算'}}}</b><button nz-button nzType="primary" [disabled]="v.state==='queued'" [nzLoading]="busy" (click)="preview(true)">确认并登记成绩</button></div>
-<nz-modal [(nzVisible)]="confirm" nzTitle="确认登记成绩？" (nzOnOk)="save()" [nzOkLoading]="busy" (nzOnCancel)="confirm=false"><ng-container *nzModalContent>本次将登记 {{calc?.score??points}} 分，考生可立即查分。请确认已复核所有识别结果和建议分数。@if(calc){<div class="note pre">{{calc.explanation}}</div>}</ng-container></nz-modal>
-}@else{<nz-spin nzSimple class="spinner"/>}

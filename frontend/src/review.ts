@@ -1,61 +1,169 @@
-import {Component,inject} from '@angular/core';
-import {FormsModule} from '@angular/forms';
-import {ActivatedRoute,RouterLink,Router} from '@angular/router';
-import {NzButtonModule} from 'ng-zorro-antd/button';
-import {NzInputNumberModule} from 'ng-zorro-antd/input-number';
-import {NzInputModule} from 'ng-zorro-antd/input';
-import {NzAlertModule} from 'ng-zorro-antd/alert';
-import {NzSpinModule} from 'ng-zorro-antd/spin';
-import {NzModalModule} from 'ng-zorro-antd/modal';
-import {Api,Attempt,Icon,MathText,PdfViewer,Marks,letter,select,kinds,total,Calculation,Question,stamp} from './ui';
-@Component({selector:'mj-review',imports:[FormsModule,RouterLink,Icon,MathText,PdfViewer,NzButtonModule,NzInputNumberModule,NzAlertModule,NzModalModule,NzSpinModule,NzInputModule],templateUrl:'./review.html'})
-export class Review{
- api=inject(Api);route=inject(ActivatedRoute);router=inject(Router);
- path='/attempts/'+this.route.snapshot.params['id']+'/review';
- a?:Attempt;stamp=stamp;calc?:Calculation;token='';edited=0;timer=0;issue='';error='';marks:Marks={};busy=false;confirm=false;select=select;letter=letter;kinds=kinds;total=total;
- constructor(){void this.load()}
- async load(){
-  try{const a=await this.api.get<Attempt>(this.path);
-   for(const [i,q] of a.questions.entries()){
-    this.marks[i+1]=structuredClone(a.reviewed?.[i+1]||a.proposed?.[i+1]||{points:this.machine(q,a.answers[i+1]),comment:q.kind==='written'?'':q.rubric})
-   }
-   this.a=a;this.calc=a.calculation;if(a.rules&&!this.calc)this.schedule()
-  }catch(e){this.error=this.api.message(e)}
- }
- machine(q:Question,ans:string[]=[]){
-  if(!ans.length||ans.some(x=>!q.correct.includes(x)))return 0;
-  return ans.length===q.correct.length?q.points:q.partial
- }
- choose(q:Question,n:number,l:string){
-  if(!this.a)return;
-  select(q,this.a.answers,n,l);this.marks[n].points=this.machine(q,this.a.answers[n]);this.schedule()
- }
- get points(){return Math.round(Object.values(this.marks).reduce((sum,m)=>sum+Number(m.points||0),0)*100)/100}
- get payload(){return {answers:this.a!.answers,marks:this.marks,version:this.a!.version,token:this.token}}
- schedule(){
-  this.edited++;this.calc=undefined;this.token='';this.issue='';clearTimeout(this.timer);
-  if(this.a?.rules)this.timer=window.setTimeout(()=>this.preview(false),1400)
- }
- ngOnDestroy(){this.edited++;clearTimeout(this.timer)}
- async preview(open:boolean){
-  clearTimeout(this.timer);
-  if(!this.a||this.busy)return;
-  const invalid=this.a.questions.findIndex((q,i)=>{const p=this.marks[i+1].points;return p==null||p<0||p>q.points});
-  if(invalid>=0){this.issue='请检查第 '+(invalid+1)+' 题得分';return}
-  const seq=this.edited;this.busy=true;this.issue='';
-  try{
-   if(this.a.rules&&!this.token){
-    const result=await this.api.post<{calculation:Calculation;token:string}>(this.path.replace('/review','/calculate'),this.payload);
-    if(seq!==this.edited)return;this.token=result.token;this.calc=result.calculation;
-   }
-   if(open)this.confirm=true
-  }catch(e){if(seq===this.edited)this.issue=this.api.message(e)}
-  finally{this.busy=false;if(seq!==this.edited&&this.a?.rules){clearTimeout(this.timer);this.timer=window.setTimeout(()=>this.preview(false),600)}}
- }
- async save(){
-  if(!this.a)return;this.busy=true;
-  try{const r=await this.api.post<{score:number}>(this.path,this.payload);
-   this.api.note('已登记 '+r.score+' 分');this.confirm=false;await this.router.navigate(['/manage',this.a.exam.id])
-  }catch(e){this.confirm=false;this.api.fail(e)}finally{this.busy=false}
- }
+import { RichView } from './rich-view';
+import { RichEdit } from './rich-edit';
+import { Component, inject } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, RouterLink, Router } from '@angular/router';
+import { NzButtonModule } from 'ng-zorro-antd/button';
+import { NzInputNumberModule } from 'ng-zorro-antd/input-number';
+import { NzInputModule } from 'ng-zorro-antd/input';
+import { NzAlertModule } from 'ng-zorro-antd/alert';
+import { NzSpinModule } from 'ng-zorro-antd/spin';
+import { NzModalModule } from 'ng-zorro-antd/modal';
+import {
+  Api,
+  Attempt,
+  Icon,
+  PdfViewer,
+  Marks,
+  letter,
+  select,
+  kinds,
+  total,
+  Calculation,
+  Question,
+  stamp,
+} from './ui';
+@Component({
+  selector: 'mj-review',
+  imports: [
+    RichView,
+    RichEdit,
+    FormsModule,
+    RouterLink,
+    Icon,
+    PdfViewer,
+    NzButtonModule,
+    NzInputNumberModule,
+    NzAlertModule,
+    NzModalModule,
+    NzSpinModule,
+    NzInputModule,
+  ],
+  templateUrl: './review.html',
+})
+export class Review {
+  api = inject(Api);
+  route = inject(ActivatedRoute);
+  router = inject(Router);
+  path = '/attempts/' + this.route.snapshot.params['id'] + '/review';
+  a?: Attempt;
+  stamp = stamp;
+  calc?: Calculation;
+  token = '';
+  edited = 0;
+  timer = 0;
+  issue = '';
+  error = '';
+  marks: Marks = {};
+  busy = false;
+  confirm = false;
+  select = select;
+  letter = letter;
+  kinds = kinds;
+  total = total;
+  constructor() {
+    void this.load();
+  }
+  async load() {
+    try {
+      const a = await this.api.get<Attempt>(this.path);
+      for (const [i, q] of a.questions.entries()) {
+        this.marks[i + 1] = structuredClone(
+          a.reviewed?.[i + 1] ||
+            a.proposed?.[i + 1] || {
+              points: this.machine(q, a.answers[i + 1]),
+              comment: q.kind === 'written' ? '' : q.rubric,
+            }
+        );
+      }
+      this.a = a;
+      this.calc = a.calculation;
+      if (a.rules && !this.calc) this.schedule();
+    } catch (e) {
+      this.error = this.api.message(e);
+    }
+  }
+  machine(q: Question, ans: string[] = []) {
+    if (!ans.length || ans.some((x) => !q.correct.includes(x))) return 0;
+    return ans.length === q.correct.length ? q.points : q.partial;
+  }
+  choose(q: Question, n: number, l: string) {
+    if (!this.a) return;
+    select(q, this.a.answers, n, l);
+    this.marks[n].points = this.machine(q, this.a.answers[n]);
+    this.schedule();
+  }
+  get expectsSheet() {
+    return this.a?.questions.some((q) => q.kind === 'written');
+  }
+  get points() {
+    return (
+      Math.round(Object.values(this.marks).reduce((sum, m) => sum + Number(m.points || 0), 0) * 100) / 100
+    );
+  }
+  get payload() {
+    return { answers: this.a!.answers, marks: this.marks, version: this.a!.version, token: this.token };
+  }
+  schedule() {
+    this.edited++;
+    this.calc = undefined;
+    this.token = '';
+    this.issue = '';
+    clearTimeout(this.timer);
+    if (this.a?.rules) this.timer = window.setTimeout(() => this.preview(false), 1400);
+  }
+  ngOnDestroy() {
+    this.edited++;
+    clearTimeout(this.timer);
+  }
+  async preview(open: boolean) {
+    clearTimeout(this.timer);
+    if (!this.a || this.busy) return;
+    const invalid = this.a.questions.findIndex((q, i) => {
+      const p = this.marks[i + 1].points;
+      return p == null || p < 0 || p > q.points;
+    });
+    if (invalid >= 0) {
+      this.issue = '请检查第 ' + (invalid + 1) + ' 题得分';
+      return;
+    }
+    const seq = this.edited;
+    this.busy = true;
+    this.issue = '';
+    try {
+      if (this.a.rules && !this.token) {
+        const result = await this.api.post<{ calculation: Calculation; token: string }>(
+          this.path.replace('/review', '/calculate'),
+          this.payload
+        );
+        if (seq !== this.edited) return;
+        this.token = result.token;
+        this.calc = result.calculation;
+      }
+      if (open) this.confirm = true;
+    } catch (e) {
+      if (seq === this.edited) this.issue = this.api.message(e);
+    } finally {
+      this.busy = false;
+      if (seq !== this.edited && this.a?.rules) {
+        clearTimeout(this.timer);
+        this.timer = window.setTimeout(() => this.preview(false), 600);
+      }
+    }
+  }
+  async save() {
+    if (!this.a) return;
+    this.busy = true;
+    try {
+      const r = await this.api.post<{ score: number }>(this.path, this.payload);
+      this.api.note('已登记 ' + r.score + ' 分');
+      this.confirm = false;
+      await this.router.navigate(['/manage', this.a.exam.id]);
+    } catch (e) {
+      this.confirm = false;
+      this.api.fail(e);
+    } finally {
+      this.busy = false;
+    }
+  }
 }

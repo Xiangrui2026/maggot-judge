@@ -1,0 +1,391 @@
+//! Figures are server-created crops of the question paper. No remote URLs, HTML,
+//! uploaded fragments, or images from the answer key enter student content.
+use super::*;
+use axum::extract::Path;
+use db::*;
+use domain::Question;
+use image::{GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder};
+use serde::{Deserialize, Serialize};
+use sqlx::types::Json as Data;
+use std::collections::HashSet;
+
+pub type Rect = [u16; 4];
+pub const WHOLE: Rect = [0, 0, 1000, 1000];
+pub const MAX_PER_QUESTION: usize = 24;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Figure {
+    #[serde(default)]
+    pub id: String,
+    pub page: u32,
+    pub rect: Rect,
+    #[serde(default)]
+    pub alt: String,
+}
+pub fn marker(n: usize) -> String {
+    format!("[[图{n}]]")
+}
+pub fn valid([x, y, right, bottom]: Rect) -> bool {
+    right <= 1000 && bottom <= 1000 && x.saturating_add(5) <= right && y.saturating_add(5) <= bottom
+}
+pub fn validate(q: &Question) -> Result<()> {
+    check(q.figures.len() <= MAX_PER_QUESTION, "每题最多 24 张插图")?;
+    let mut seen = vec![false; q.figures.len()];
+    for text in std::iter::once(&q.text).chain(&q.options) {
+        for part in text.split("[[图").skip(1) {
+            let n = part
+                .split_once("]]")
+                .and_then(|(s, _)| s.parse::<usize>().ok())
+                .filter(|n| *n > 0 && *n <= q.figures.len() && part.starts_with(&format!("{n}]]")))
+                .ok_or_else(|| {
+                    Error::bad("找不到对应插图，请检查 [[图1]] 等标记，或重新框选插图")
+                })?;
+            seen[n - 1] = true;
+        }
+    }
+    for (i, f) in q.figures.iter().enumerate() {
+        check(
+            seen[i],
+            &format!(
+                "插图 {} 未放入题干或选项，请插入 {} 或移除该图",
+                i + 1,
+                marker(i + 1)
+            ),
+        )?;
+        check(
+            valid(f.rect) && (1..=50).contains(&f.page) && f.alt.chars().count() <= 120,
+            "插图位置或说明无效",
+        )?;
+        check(
+            f.id.len() == 32 && f.id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "插图尚未保存，请重新框选",
+        )?;
+    }
+    Ok(())
+}
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
+    // Input is always a JPEG produced by our own bounded Poppler renderer.
+    image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)
+        .map_err(|_| Error::bad("试卷原页读取失败，请重新解析"))
+}
+fn clip(image: &image::DynamicImage, rect: Rect) -> Result<Vec<u8>> {
+    check(valid(rect), "请在原页范围内框选更大的区域")?;
+    let (w, h) = image.dimensions();
+    let [x, y, r, b] = rect.map(u32::from);
+    let (left, top) = (x * w / 1000, y * h / 1000);
+    let width = (r * w).div_ceil(1000) - left;
+    let height = (b * h).div_ceil(1000) - top;
+    let cut = image.crop_imm(left, top, width, height);
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 94)
+        .encode_image(&cut)
+        .map_err(|_| Error::bad("裁切插图失败，请重新选择区域"))?;
+    Ok(jpeg)
+}
+
+pub type Asset = (Figure, Vec<u8>);
+pub fn materialize(pages: &[Vec<u8>], qs: &mut [Question]) -> Result<Vec<Asset>> {
+    let mut assets = vec![];
+    let mut total = 0;
+    for (i, bytes) in pages.iter().enumerate() {
+        let mut source = None;
+        for q in qs.iter_mut() {
+            for f in &mut q.figures {
+                if f.page as usize != i + 1 {
+                    continue;
+                }
+                if let Some((stored, _)) = assets
+                    .iter()
+                    .find(|(a, _): &&Asset| a.page == f.page && a.rect == f.rect)
+                {
+                    f.id.clone_from(&stored.id);
+                    continue;
+                }
+                let jpeg = if f.rect == WHOLE {
+                    bytes.clone()
+                } else {
+                    if source.is_none() {
+                        source = Some(decode(bytes)?);
+                    }
+                    clip(source.as_ref().unwrap(), f.rect)?
+                };
+                total += jpeg.len();
+                check(
+                    assets.len() < 400 && total <= 48 * 1024 * 1024,
+                    "插图过多，请将试卷分成多场或缩小图片范围",
+                )?;
+                f.id = id();
+                assets.push((f.clone(), jpeg));
+            }
+        }
+    }
+    Ok(assets)
+}
+async fn insert(
+    c: &mut SqliteConnection,
+    eid: &str,
+    f: &Figure,
+    bytes: &[u8],
+    linked: bool,
+) -> Result<()> {
+    sqlx::query("INSERT INTO figures(exam,id,page,rect,jpeg,linked) VALUES(?,?,?,?,?,?)")
+        .bind(eid)
+        .bind(&f.id)
+        .bind(f.page)
+        .bind(Data(f.rect))
+        .bind(bytes)
+        .bind(linked)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+pub async fn replace_assets(c: &mut SqliteConnection, eid: &str, assets: &[Asset]) -> Result<()> {
+    sqlx::query("DELETE FROM figures WHERE exam=?")
+        .bind(eid)
+        .execute(&mut *c)
+        .await?;
+    for (f, bytes) in assets {
+        insert(c, eid, f, bytes, true).await?;
+    }
+    Ok(())
+}
+pub async fn store_pages(c: &mut SqliteConnection, eid: &str, pages: &[Vec<u8>]) -> Result<()> {
+    sqlx::query("DELETE FROM paper_pages WHERE exam=?")
+        .bind(eid)
+        .execute(&mut *c)
+        .await?;
+    for (i, bytes) in pages.iter().enumerate() {
+        sqlx::query("INSERT INTO paper_pages(exam,page,jpeg) VALUES(?,?,?)")
+            .bind(eid)
+            .bind(i as i64 + 1)
+            .bind(bytes.as_slice())
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+// An imported bank item keeps an independent image snapshot, scoped to the new exam.
+// A borrowed id is usable only when it belongs to the same teacher.
+pub async fn link(c: &mut SqliteConnection, e: &Exam, qs: &[Question]) -> Result<()> {
+    let mut seen = HashSet::new();
+    sqlx::query("UPDATE figures SET linked=0 WHERE exam=? AND linked=1")
+        .bind(&e.id)
+        .execute(&mut *c)
+        .await?;
+    let mut total = 0_i64;
+    for (i, q) in qs.iter().enumerate() {
+        for f in &q.figures {
+            if !seen.insert((&f.id, f.page, f.rect)) {
+                continue;
+            }
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT length(jpeg) FROM figures WHERE exam=? AND id=? AND page=? AND rect=?",
+            )
+            .bind(&e.id)
+            .bind(&f.id)
+            .bind(f.page)
+            .bind(Data(f.rect))
+            .fetch_optional(&mut *c)
+            .await?;
+            let size = if let Some(size) = existing {
+                sqlx::query("UPDATE figures SET linked=1 WHERE exam=? AND id=?")
+                    .bind(&e.id)
+                    .bind(&f.id)
+                    .execute(&mut *c)
+                    .await?;
+                size
+            } else {
+                let jpeg:Vec<u8>=sqlx::query_scalar("SELECT f.jpeg FROM figures f JOIN exams e ON e.id=f.exam WHERE f.id=? AND e.owner=? AND f.page=? AND f.rect=? AND f.linked=1 LIMIT 1")
+                .bind(&f.id).bind(&e.owner).bind(f.page).bind(Data(f.rect)).fetch_optional(&mut *c).await?
+                .ok_or_else(||Error::bad(format!("第 {} 题的插图不存在或已失效，请重新框选",i+1)))?;
+                insert(c, &e.id, f, &jpeg, true).await?;
+                jpeg.len() as i64
+            };
+            total += size;
+            check(
+                seen.len() <= 400 && total <= 48 * 1024 * 1024,
+                "试卷插图过多，请减少大图或重复图片",
+            )?;
+        }
+    }
+    sqlx::query("DELETE FROM figures WHERE exam=? AND linked=0")
+        .bind(&e.id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+fn jpeg(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CONTENT_DISPOSITION, "inline"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+pub async fn download(
+    State(s): State<App>,
+    u: User,
+    Path((eid, asset)): Path<(String, String)>,
+) -> Result<Response> {
+    let mut c = s.db.begin().await?;
+    let e = exam(&mut c, &eid).await?;
+    let owner = e.owns(&u);
+    if !owner {
+        let a = mine(&mut c, &eid, &u.sub)
+            .await?
+            .ok_or_else(Error::missing)?;
+        let sitting = e.admits(Some(&u)) && a.state == "running" && !a.expired(&e, now());
+        let report =
+            a.state == "graded" && (e.settings.reports_early || now() >= e.settings.closes);
+        if !sitting && !report {
+            return Err(Error::missing());
+        }
+    }
+    let bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND (linked=1 OR ?)")
+            .bind(eid)
+            .bind(asset)
+            .bind(owner)
+            .fetch_one(&mut *c)
+            .await?;
+    Ok(jpeg(bytes))
+}
+
+pub async fn page(
+    State(s): State<App>,
+    u: User,
+    Path((eid, n)): Path<(String, u32)>,
+) -> Result<Response> {
+    let mut c = s.db.begin().await?;
+    let e = exam(&mut c, &eid).await?;
+    e.manage(&u)?;
+    check((1..=50).contains(&n), "请选择有效的原卷页码")?;
+    if let Some(bytes) = sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=? AND page=?")
+        .bind(&eid)
+        .bind(n)
+        .fetch_optional(&mut *c)
+        .await?
+    {
+        return Ok(jpeg(bytes));
+    }
+    // On-demand compatibility for exams created before page images were stored.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM paper_pages WHERE exam=?")
+        .bind(&eid)
+        .fetch_one(&mut *c)
+        .await?;
+    check(
+        count == 0 && e.state != "analyzing",
+        "当前页不存在，请检查页码",
+    )?;
+    let raw = pdf(&mut c, &eid, "paper").await?;
+    c.commit().await?;
+    let pages = papers::images(&s, &raw).await?;
+    let mut tx = write(&s).await?;
+    if exam(&mut tx, &eid).await?.version != e.version {
+        return Err(Error::conflict("试卷已更新，请刷新页面"));
+    }
+    store_pages(&mut tx, &eid, &pages).await?;
+    tx.commit().await?;
+    let bytes = pages
+        .into_iter()
+        .nth(n as usize - 1)
+        .ok_or_else(Error::missing)?;
+    Ok(jpeg(bytes))
+}
+#[derive(Deserialize)]
+pub struct Crop {
+    version: i64,
+    page: u32,
+    rect: Rect,
+}
+async fn editable(c: &mut SqliteConnection, u: &User, eid: &str, v: i64) -> Result<()> {
+    let e = exam(c, eid).await?;
+    e.manage(u)?;
+    if e.version != v {
+        return Err(Error::conflict("试卷已更新，请刷新后重新框选"));
+    }
+    let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attempts WHERE exam=?)")
+        .bind(eid)
+        .fetch_one(&mut *c)
+        .await?;
+    check(
+        !locked && e.state != "analyzing",
+        "试卷已锁定，不能修改配图",
+    )
+}
+pub async fn crop(
+    State(s): State<App>,
+    u: User,
+    Path(eid): Path<String>,
+    Json(input): Json<Crop>,
+) -> Reply {
+    check(
+        valid(input.rect),
+        "请在原页范围内框选图片，宽高至少占该页的 0.5%",
+    )?;
+    let mut c = s.db.begin().await?;
+    editable(&mut c, &u, &eid, input.version).await?;
+    let bytes: Vec<u8> = sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=? AND page=?")
+        .bind(&eid)
+        .bind(input.page)
+        .fetch_one(&mut *c)
+        .await?;
+    c.commit().await?;
+    let f = Figure {
+        id: id(),
+        page: input.page,
+        rect: input.rect,
+        alt: "试题插图".into(),
+    };
+    let _permit = s.rendering.acquire().await.unwrap();
+    let jpeg = tokio::task::spawn_blocking(move || clip(&decode(&bytes)?, input.rect))
+        .await
+        .map_err(|_| Error::unavailable("裁图任务中断，请重试"))??;
+    let mut tx = write(&s).await?;
+    editable(&mut tx, &u, &eid, input.version).await?;
+    let (count, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),coalesce(sum(length(jpeg)),0) FROM figures WHERE exam=? AND linked=0",
+    )
+    .bind(&eid)
+    .fetch_one(&mut *tx)
+    .await?;
+    check(
+        count < 400 && total + jpeg.len() as i64 <= 48 * 1024 * 1024,
+        "未保存的插图过多，请先保存试卷",
+    )?;
+    insert(&mut tx, &eid, &f, &jpeg, false).await?;
+    tx.commit().await?;
+    Ok(Json(json!(f)))
+}
+
+pub async fn grading_images(
+    s: &App,
+    eid: &str,
+    qs: &[Question],
+) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
+    let mut labels = Vec::new();
+    let mut bytes = Vec::new();
+    let mut total = 0;
+    for (i, q) in qs.iter().enumerate().filter(|(_, q)| q.written()) {
+        for (k, f) in q.figures.iter().enumerate() {
+            let jpeg: Vec<u8> =
+                sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND linked=1")
+                    .bind(eid)
+                    .bind(&f.id)
+                    .fetch_one(&s.db)
+                    .await?;
+            total += jpeg.len();
+            check(
+                total <= 30 * 1024 * 1024,
+                "主观题插图过大，请对照试卷人工评分",
+            )?;
+            labels.push(format!("第 {} 题 {}", i + 1, marker(k + 1)));
+            bytes.push(jpeg);
+        }
+    }
+    Ok((labels, bytes))
+}

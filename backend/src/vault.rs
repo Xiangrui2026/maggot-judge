@@ -5,6 +5,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::Deserialize;
 
+fn context(provider: &str, endpoint: &str) -> String {
+    if endpoint.is_empty() {
+        provider.to_owned()
+    } else {
+        format!("{provider}:{}:{endpoint}", endpoint.len())
+    }
+}
 pub struct Vault {
     key: LessSafeKey,
     pub demo: bool,
@@ -43,7 +50,7 @@ impl Vault {
                 let blob = vault
                     .seal(&id, "deepseek", model, secret.trim())
                     .map_err(|_| anyhow::anyhow!("AI bootstrap failed"))?;
-                sqlx::query("INSERT INTO profiles VALUES(?,'deepseek',?,?,?)")
+                sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated) VALUES(?,'deepseek',?,?,?)")
                     .bind(&id)
                     .bind(model)
                     .bind(blob)
@@ -85,11 +92,12 @@ impl Vault {
         String::from_utf8(clear.to_vec()).map_err(|_| crypto())
     }
     async fn model(&self, db: &SqlitePool, task: &str, profile: Option<&str>) -> Result<Vision> {
-        let row:Option<(String,String,String,Vec<u8>)>=sqlx::query_as("SELECT id,provider,model,sealed FROM profiles WHERE id=coalesce(?,(SELECT profile FROM tasks WHERE task=?))").bind(profile).bind(task).fetch_optional(db).await?;
-        let (id, provider, model, data) =
+        type Profile = (String, String, String, Vec<u8>, String);
+        let row:Option<Profile>=sqlx::query_as("SELECT id,provider,model,sealed,endpoint FROM profiles WHERE id=coalesce(?,(SELECT profile FROM tasks WHERE task=?))").bind(profile).bind(task).fetch_optional(db).await?;
+        let (id, provider, model, data, endpoint) =
             row.ok_or_else(|| Error::bad("该任务尚未配置模型，请联系管理员"))?;
-        let secret = self.decrypt(&id, &provider, &model, data)?;
-        Vision::new(&provider, model, secret)
+        let secret = self.decrypt(&id, &context(&provider, &endpoint), &model, data)?;
+        Vision::new(&provider, model, secret, &endpoint)
     }
     pub async fn analysis(&self, db: &SqlitePool) -> Result<Box<dyn ai::Analysis>> {
         #[cfg(any(debug_assertions, test))]
@@ -120,14 +128,14 @@ impl Vault {
         Ok(Box::new(self.model(db, "grade", None).await?))
     }
 }
-fn admin(u: &User) -> Result<()> {
+pub(crate) fn admin(u: &User) -> Result<()> {
     if u.admin && u.strong {
         Ok(())
     } else {
         Err(Error::denied())
     }
 }
-async fn audit(
+pub(crate) async fn audit(
     c: &mut SqliteConnection,
     actor: &str,
     op: &str,
@@ -145,8 +153,8 @@ async fn audit(
 pub async fn list(State(s): State<App>, u: User) -> Reply {
     admin(&u)?;
     let mut tx = s.db.begin().await?;
-    let rows = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT id,provider,model,updated FROM profiles ORDER BY updated DESC",
+    let rows = sqlx::query_as::<_, (String, String, String, i64, String)>(
+        "SELECT id,provider,model,updated,endpoint FROM profiles ORDER BY updated DESC",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -157,7 +165,7 @@ pub async fn list(State(s): State<App>, u: User) -> Reply {
             .into_iter()
             .collect();
     Ok(Json(
-        json!({"demo":s.vault.demo,"items":rows.into_iter().map(|(id,provider,model,updated)|json!({"id":id,"provider":provider,"model":model,"updated":updated})).collect::<Vec<_>>(),"tasks":tasks}),
+        json!({"demo":s.vault.demo,"items":rows.into_iter().map(|(id,provider,model,updated,endpoint)|json!({"endpoint":endpoint,"id":id,"provider":provider,"model":model,"updated":updated})).collect::<Vec<_>>(),"tasks":tasks}),
     ))
 }
 #[derive(Deserialize)]
@@ -166,6 +174,10 @@ pub struct Input {
     provider: String,
     model: String,
     key: String,
+    #[serde(default)]
+    endpoint: String,
+    #[serde(default)]
+    replace: Option<String>,
 }
 pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply {
     admin(&u)?;
@@ -185,17 +197,34 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
             && model != secret,
         "请填写模型名称，不要在此处填写密钥",
     )?;
-    let _ = Vision::new(&v.provider, model.into(), secret.into())?;
+    let endpoint = endpoints::normalize(&v.provider, &v.endpoint)?;
+    check(
+        !endpoint.contains(secret) && !endpoint.contains("sk-"),
+        "请勿在服务地址中包含密钥",
+    )?;
+    let _ = Vision::new(&v.provider, model.into(), secret.into(), &endpoint)?;
     let mut tx = db::write(&s).await?;
     let old: Option<String> =
-        sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=?")
+        sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=? AND endpoint=?")
             .bind(&v.provider)
             .bind(model)
+            .bind(&endpoint)
             .fetch_optional(&mut *tx)
             .await?;
+    if v.replace
+        .as_ref()
+        .is_some_and(|id| Some(id) != old.as_ref())
+        || (v.provider == "compatible" && old.is_some() && v.replace.is_none())
+    {
+        return Err(Error::conflict(
+            "模型地址或名称已存在，请使用对应模型的「替换密钥」",
+        ));
+    }
     let id = old.unwrap_or_else(id);
-    let data = s.vault.seal(&id, &v.provider, model, secret)?;
-    sqlx::query("INSERT INTO profiles VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,updated=excluded.updated").bind(&id).bind(&v.provider).bind(model).bind(data).bind(now()).execute(&mut *tx).await?;
+    let data = s
+        .vault
+        .seal(&id, &context(&v.provider, &endpoint), model, secret)?;
+    sqlx::query("INSERT INTO profiles VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,updated=excluded.updated").bind(&id).bind(&v.provider).bind(model).bind(data).bind(now()).bind(&endpoint).execute(&mut *tx).await?;
     audit(&mut tx, &u.sub, "save", &id).await?;
     tx.commit().await?;
     Ok(Json(json!({"id":id})))
@@ -240,4 +269,60 @@ pub async fn probe(State(s): State<App>, u: User, Path(id): Path<String>) -> Rep
     admin(&u)?;
     s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
     Ok(Json(json!({"ok":true})))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn upgrades_keep_existing_credentials_assignments_and_student_records() {
+    use sqlx::sqlite::SqlitePoolOptions;
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../migrations/0001_judge.sql"),
+        include_str!("../migrations/0002_models.sql"),
+        include_str!("../migrations/0003_calculations.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&db).await.unwrap();
+    }
+    let vault = Vault::new(&rand::random::<[u8; 32]>(), false).unwrap();
+    let secret = id();
+    let cipher = vault
+        .seal("model-1", "deepseek", "deepseek-flash", &secret)
+        .unwrap();
+    sqlx::query("INSERT INTO profiles VALUES('model-1','deepseek','deepseek-flash',?,1234)")
+        .bind(cipher)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql("UPDATE tasks SET profile='model-1';
+        INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES('q','t','Teacher','{}','published',1,'pdf','pdf');
+        INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,score) VALUES('r','q','s','Student',0,'graded',1,2,8750);").execute(&db).await.unwrap();
+    for sql in [
+        include_str!("../migrations/0004_illustrations.sql"),
+        include_str!("../migrations/0005_endpoints.sql"),
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    for task in ["analyze", "grade", "read", "calculate"] {
+        vault.model(&db, task, None).await.unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT score FROM attempts WHERE id='r'")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        8750
+    );
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

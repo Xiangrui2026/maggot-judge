@@ -3,9 +3,13 @@ mod attempts;
 mod auth;
 mod db;
 mod domain;
+mod endpoints;
 mod exams;
+mod figures;
 mod fixture;
+mod layout;
 mod papers;
+mod prompts;
 mod vault;
 mod worker;
 
@@ -145,6 +149,15 @@ fn router(s: App) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route(
+            "/api/admin/analysis-prompt",
+            get(prompts::get)
+                .put(prompts::put)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route("/api/exams/{id}/figures/{asset}", get(figures::download))
+        .route("/api/exams/{id}/figures", post(figures::crop))
+        .route("/api/exams/{id}/pages/{number}", get(figures::page))
+        .route(
             "/api/admin/models",
             get(vault::list)
                 .put(vault::save)
@@ -168,6 +181,7 @@ fn router(s: App) -> Router {
             "/api/exams/{id}",
             get(exams::detail).put(exams::save).delete(exams::remove),
         )
+        .route("/api/exams/{id}/duplicate", post(exams::duplicate))
         .route("/api/exams/{id}/retry", upload(post(exams::retry)))
         .route("/api/exams/{id}/manage", get(exams::manage))
         .route("/api/exams/{id}/start", post(attempts::start))

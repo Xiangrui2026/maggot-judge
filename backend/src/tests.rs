@@ -471,3 +471,337 @@ fn check_calculation_totals() {
     calc.parts[0].points = 17.5;
     assert!(calc.validate(&cfg).is_err());
 }
+#[tokio::test]
+async fn prompts_are_admin_only_and_frozen_at_submission() {
+    let t = Suite::new().await;
+    let url = "admin/analysis-prompt";
+    for user in ["student", "teacher"] {
+        t.call(user, "GET", url, json!(null), 403).await;
+        t.call(
+            user,
+            "PUT",
+            url,
+            json!({"revision":0,"value":"change"}),
+            403,
+        )
+        .await;
+    }
+    let initial = t.get("admin", url).await;
+    assert!(initial["value"].as_str().unwrap().contains("保留配图"));
+    let custom = json!({"revision":0,"value":"按栏阅读，先左后右。"});
+    let r = t.call("admin", "PUT", url, custom.clone(), 200).await;
+    t.call("admin", "PUT", url, custom, 409).await;
+    let mut cfg = settings(false);
+    cfg["parse_note"] = json!("第 1 题两个选项是图片。");
+    let id = t
+        .post(
+            "teacher",
+            "exams",
+            json!({"meta":{"settings":cfg},"_files":["paper","key"]}),
+        )
+        .await;
+    let p = format!("exams/{}", id["id"].as_str().unwrap());
+    let reset = t
+        .call(
+            "admin",
+            "PUT",
+            url,
+            json!({"revision":r["revision"],"reset":true,"value":""}),
+            200,
+        )
+        .await;
+    assert_eq!(initial["value"], reset["value"]);
+    let system: String = sqlx::query_scalar("SELECT analysis_system FROM jobs")
+        .fetch_one(&t.s.db)
+        .await
+        .unwrap();
+    assert_eq!(system, r["value"]);
+    let (sys, user) = ai::AnalysisInput {
+        system: &system,
+        scoring: "每题两分",
+        note: cfg["parse_note"].as_str().unwrap(),
+        layout: &layout::Layout::default(),
+        paper: &[],
+        key: &[],
+    }
+    .messages();
+    assert!(sys.contains(&system) && sys.contains("figures") && !sys.contains("每题两分"));
+    assert!(user.contains("每题两分") && user.contains("两个选项是图片"));
+    worker::tick(&t.s).await.unwrap();
+    let m = format!("{p}/manage");
+    let mut e = t.get("teacher", &m).await;
+    assert_eq!(e["promptRevision"], r["revision"]);
+    assert_eq!(e["settings"]["parse_note"], cfg["parse_note"]);
+    e["settings"]["parse_note"] = json!("new prompt");
+    t.call(
+        "teacher",
+        "PUT",
+        &p,
+        json!({"version":e["version"],"settings":e["settings"],"publish":true}),
+        422,
+    )
+    .await;
+    cfg["precheck"] = json!(false);
+    t.post(
+        "teacher",
+        &format!("{p}/retry"),
+        json!({"meta":{"settings":cfg,"version":e["version"]},"_files":[]}),
+    )
+    .await;
+    worker::tick(&t.s).await.unwrap();
+    assert_eq!(
+        t.get("teacher", &m).await["promptRevision"],
+        reset["revision"]
+    );
+    let view = t.get("student", &p).await;
+    assert!(view["settings"].get("parse_note").is_none());
+}
+
+#[tokio::test]
+async fn compatible_keys_cannot_be_redirected_or_reused_by_another_endpoint() {
+    let t = Suite::new().await;
+    let key = id();
+    let url = "admin/models";
+    let mut body = json!({"provider":"compatible","model":"vision-v1","key":key,"endpoint":"https://api.example.org/v1"});
+    let a = t.call("admin", "PUT", url, body.clone(), 200).await;
+    t.call("admin", "PUT", url, body.clone(), 409).await;
+    body["endpoint"] = json!("https://models.example.com/custom");
+    let b = t.call("admin", "PUT", url, body.clone(), 200).await;
+    assert_ne!(a["id"], b["id"]);
+    body["replace"] = a["id"].clone();
+    t.call("admin", "PUT", url, body.clone(), 409).await;
+    let models = t.get("admin", url).await;
+    assert_eq!(models["items"].as_array().unwrap().len(), 2);
+    assert!(!models.to_string().contains(&key));
+    sqlx::query(
+        "UPDATE profiles SET endpoint='https://example.org/v1/chat/completions' WHERE id=?",
+    )
+    .bind(a["id"].as_str().unwrap())
+    .execute(&t.s.db)
+    .await
+    .unwrap();
+    let test = format!("{url}/{}/test", a["id"].as_str().unwrap());
+    let r = t.call("admin", "POST", &test, json!({}), 503).await;
+    assert!(r["error"].as_str().unwrap().contains("密钥不可用"));
+}
+
+#[tokio::test]
+async fn vector_art_table_and_missing_figure_recovery() {
+    let t = Suite::new().await;
+    let (images, words) = papers::render(&t.s, &fixture::illustrated(), true)
+        .await
+        .unwrap();
+    let layout = layout::detect(&images, &words).unwrap();
+    assert_eq!(layout.regions.len(), 3, "{layout:?}");
+    assert!(layout.scans.is_empty());
+    let mut qs:Questions=serde_json::from_value(json!([{"kind":"single","text":"1. Which?","options":["[[图1]]","[[图2]]"],"correct":["B"],"points":2,"page":1,"figures":[layout.regions[0],layout.regions[1]]},{"kind":"written","text":"2. Calculate","rubric":"x=3","points":5,"page":1}])).unwrap();
+    layout::reconcile(&mut qs, &layout, 1).unwrap();
+    assert!(qs[0].uncertain && qs[0].text.contains("[[图3]]"));
+    assert_eq!(qs[0].figures.len(), 3);
+    let assets = figures::materialize(&images, &mut qs).unwrap();
+    validate_questions(&qs).unwrap();
+    assert_eq!(assets.len(), 3);
+    for (f, b) in &assets {
+        let im = image::load_from_memory(b).unwrap();
+        assert!(im.width() > 100 && im.height() > 80);
+        assert!(im.width() < 1100 && im.height() < 500);
+        assert_eq!(f.page, 1);
+        assert!(im.to_luma8().iter().filter(|p| **p < 160).count() > 900);
+    }
+    let scans = layout::detect(&images, "").unwrap();
+    assert_eq!(scans.scans, vec![1]);
+    qs[1].text = "看图".into();
+    layout::reconcile(&mut qs[1..], &scans, 1).unwrap();
+    assert!(qs[1].uncertain);
+    assert_eq!(qs[1].figures[0].rect, figures::WHOLE);
+}
+
+#[tokio::test]
+async fn illustrations_obey_pause_submission_release_ownership_and_bank_copy() {
+    let t = Suite::new().await;
+    let p = t.published(false, false).await;
+    let m = format!("{p}/manage");
+    let e = t.get("teacher", &m).await;
+    let crop = format!("{p}/figures");
+    let page = format!("{p}/pages/1");
+    let input = json!({"version":e["version"],"page":1,"rect":[10,10,700,500]});
+    t.call("teacher2", "POST", &crop, input.clone(), 404).await;
+    t.call("student", "GET", &page, json!(null), 404).await;
+    t.get("teacher", &page).await;
+    let f = t.post("teacher", &crop, input.clone()).await;
+    let path = format!("{crop}/{}", f["id"].as_str().unwrap());
+    t.call("student", "GET", &path, json!(null), 404).await;
+    t.get("teacher", &path).await;
+    let mut qs = e["questions"].clone();
+    qs[3]["figures"] = json!([f]);
+    qs[3]["text"] = json!("测试图表\n[[图1]]");
+    let mut update =
+        json!({"questions":qs,"settings":e["settings"],"version":e["version"],"publish":true});
+    t.call("teacher", "PUT", &p, update.clone(), 200).await;
+    let e = t.get("teacher", &m).await;
+    let a = t.post("student", &format!("{p}/start"), json!({})).await;
+    let sit = format!("attempts/{}", a["id"].as_str().unwrap());
+    t.get("student", &path).await;
+    t.call("other", "GET", &path, json!(null), 404).await;
+    t.call(
+        "teacher",
+        "POST",
+        &crop,
+        json!({"version":e["version"],"page":1,"rect":[0,0,500,500]}),
+        422,
+    )
+    .await;
+    t.call(
+        "student",
+        "PUT",
+        &sit,
+        json!({"version":1,"action":"pause","answers":{}}),
+        200,
+    )
+    .await;
+    t.call("student", "GET", &path, json!(null), 404).await;
+    t.call(
+        "student",
+        "PUT",
+        &sit,
+        json!({"version":2,"action":"resume","answers":{}}),
+        200,
+    )
+    .await;
+    t.post(
+        "student",
+        &format!("{sit}/sheet"),
+        json!({"meta":{"version":3},"_files":["sheet"]}),
+    )
+    .await;
+    t.call(
+        "student",
+        "PUT",
+        &sit,
+        json!({"version":4,"action":"submit","answers":{}}),
+        200,
+    )
+    .await;
+    worker::tick(&t.s).await.unwrap();
+    let review = format!("{sit}/review");
+    let r = t.get("teacher", &review).await;
+    t.post(
+        "teacher",
+        &review,
+        json!({"version":r["version"],"answers":{},"marks":r["proposed"]}),
+    )
+    .await;
+    t.call("student", "GET", &path, json!(null), 404).await;
+    let mut cfg = e["settings"].clone();
+    cfg["reports_early"] = json!(true);
+    t.call(
+        "teacher",
+        "PUT",
+        &p,
+        json!({"version":e["version"],"settings":cfg,"publish":true}),
+        200,
+    )
+    .await;
+    t.get("student", &path).await;
+    let bank = t.get("teacher", "bank").await;
+    assert_eq!(bank["items"][0]["question"]["figures"][0]["id"], f["id"]);
+    let p2 = t.published(false, false).await;
+    let m2 = t.get("teacher", &format!("{p2}/manage")).await;
+    update["version"] = m2["version"].clone();
+    t.call("teacher", "PUT", &p2, update.clone(), 200).await;
+    t.get(
+        "teacher",
+        &format!("{p2}/figures/{}", f["id"].as_str().unwrap()),
+    )
+    .await;
+    update["version"] = json!(m2["version"].as_i64().unwrap() + 1);
+    update["questions"][3]["figures"][0]["id"] = json!(id());
+    t.call("teacher", "PUT", &p2, update, 422).await;
+}
+
+#[tokio::test]
+async fn duplicates_isolate_students_and_failed_reanalysis_keeps_previous_draft() {
+    let t = Suite::new().await;
+    let source = t.published(true, false).await;
+    t.post("student", &format!("{source}/start"), json!({}))
+        .await;
+    let route = format!("{source}/duplicate");
+    t.call("teacher2", "POST", &route, json!({}), 404).await;
+    let id = t.post("teacher", &route, json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft = format!("exams/{id}");
+    let path = format!("{draft}/manage");
+    let original = t.get("teacher", &format!("{source}/manage")).await;
+    let copy = t.get("teacher", &path).await;
+    assert_eq!(copy["state"], "draft");
+    assert_eq!(copy["settings"]["precheck"], true);
+    assert_eq!(copy["settings"]["private"], true);
+    assert_eq!(copy["settings"]["invites"], json!([]));
+    assert_eq!(copy["questions"], original["questions"]);
+    assert_eq!(copy["attempts"], json!([]));
+    assert_eq!(original["attempts"].as_array().unwrap().len(), 1);
+    t.call("student", "GET", &draft, json!(null), 404).await;
+    let mut settings = copy["settings"].clone();
+    settings["invites"] = json!(["student"]);
+    settings["parse_note"] = json!("换一份全新试题");
+    let retry = format!("{draft}/retry");
+    t.post(
+        "teacher",
+        &retry,
+        json!({"meta":{"version":copy["version"],"settings":settings},"_files":["paper","key"]}),
+    )
+    .await;
+    // Simulate damage after upload validation but before the worker processes the new file.
+    db::put_pdf(
+        &mut t.s.db.acquire().await.unwrap(),
+        &id,
+        "new-paper",
+        b"broken",
+    )
+    .await
+    .unwrap();
+    worker::tick(&t.s).await.unwrap();
+    let restored = t.get("teacher", &path).await;
+    assert_eq!(restored["state"], "failed");
+    assert!(restored["error"].as_str().unwrap().contains("已恢复"));
+    assert_eq!(restored["settings"], copy["settings"]);
+    assert_eq!(restored["questions"], copy["questions"]);
+    assert_eq!(restored["pageCount"], 1);
+    t.post(
+        "teacher",
+        &retry,
+        json!({"meta":{"version":restored["version"],"settings":settings},"_files":["paper"]}),
+    )
+    .await;
+    db::put_pdf(
+        &mut t.s.db.acquire().await.unwrap(),
+        &id,
+        "new-paper",
+        &fixture::illustrated(),
+    )
+    .await
+    .unwrap();
+    worker::tick(&t.s).await.unwrap();
+    let updated = t.get("teacher", &path).await;
+    assert_eq!(updated["state"], "draft");
+    assert_eq!(updated["settings"], settings);
+    assert_eq!(
+        db::pdf(&mut t.s.db.acquire().await.unwrap(), &id, "paper")
+            .await
+            .unwrap(),
+        fixture::illustrated()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM documents WHERE slot LIKE 'new-%'")
+            .fetch_one(&t.s.db)
+            .await
+            .unwrap(),
+        0
+    );
+    let still_live = t.get("teacher", &format!("{source}/manage")).await;
+    for key in ["version", "state", "settings", "questions", "attempts"] {
+        assert_eq!(original[key], still_live[key]);
+    }
+}

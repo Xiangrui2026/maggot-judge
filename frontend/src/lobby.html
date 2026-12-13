@@ -1,36 +1,185 @@
-@if(allowed){
-<section [class]="hall?'hero':'page-head row between wrap'"><div>
-@if(hall){<div class="eyebrow"><span></span> MAGGOT JUDGE</div>}
-<h1>{{title}}</h1><p>{{intro}}</p>
-@if(hall){<div class="row hero-actions">@if(!api.user){<a nz-button nzType="primary" [href]="api.login()">登录 Maggot IAM <mj-i n="next" [size]="16"/></a>}@else{<a nz-button nzType="primary" routerLink="/history">我的考试 <mj-i n="next" [size]="16"/></a>}@if(api.user?.teacher){<a nz-button routerLink="/manage/new"><mj-i n="plus"/>创建考试</a>}</div>}
-</div>
-@if(manage){<a nz-button nzType="primary" routerLink="/manage/new"><mj-i n="plus"/> 创建考试</a>}
-@if(hall){<img class="hero-art" src="/exam.svg" alt=""/>}
-</section>
-<div class="filters">
-<nz-tabs [(nzSelectedIndex)]="index" (nzSelectedIndexChange)="page=1" [nzAnimated]="false">@for(tab of tabs;track tab;let i=$index){<nz-tab [nzTitle]="label"><ng-template #label>{{tab}}<span class="count">{{count(i)}}</span></ng-template></nz-tab>}</nz-tabs>
-<div class="row search-group"><div class="search"><mj-i n="search"/><input nz-input type="search" aria-label="搜索考试" placeholder="搜索考试名称或教师" [(ngModel)]="query" (ngModelChange)="page=1"/></div><button nz-button (click)="load()" aria-label="刷新" title="刷新" [nzLoading]="loading"><mj-i n="refresh" [size]="16"/></button></div>
-</div>
-@if(error){<section class="panel empty"><p>{{error}}</p><button nz-button (click)="load()">重新加载</button></section>}
-@else if(loading){<nz-spin nzSimple nzSize="large" class="spinner"/>}
-@else if(!cards.length){<section class="panel empty"><nz-empty [nzNotFoundContent]="nothing" [nzNotFoundFooter]="emptyActions"/>
-<ng-template #nothing><h3>{{index||query?'没有匹配的考试':manage?'还没有创建考试':hall?'暂无可参加的考试':'暂无考试记录'}}</h3>
-<span class="muted">{{index||query?'试试其他关键词，或切换考试状态。':manage?'上传试卷和答案 PDF，或从石库导入排版好的组卷。':hall?(api.user?'老师发布考试后，将在这里显示。':'当前暂无公开考试。受邀考生请先登录对应账号。'):'前往考试大厅选择一场考试。'}}</span></ng-template>
-<ng-template #emptyActions>@if(index||query){<button nz-button (click)="index=0;query='';page=1">清除筛选</button>}@else if(!hall){<a nz-button [routerLink]="manage?'/manage/new':'/'">{{manage?'创建第一场考试':'浏览考试'}}</a>}</ng-template>
-</section>}
-@else{<div class="tiles">@for(i of cards;track i.id){
-<a class="panel tile" [routerLink]="link(i)">
-<div class="row between"><span class="muted row"><mj-i [n]="i.settings.private?'lock':'globe'" [size]="15"/>{{i.settings.private?'内部考试':'公开考试'}}</span><span class="badge" [attr.data-status]="state(i)">{{state(i)}}</span></div>
-<div><h3>{{i.settings.title}}</h3><span class="muted">{{i.author}} · {{i.total}} 道题</span></div>
-<div class="stack small"><span class="row"><mj-i n="calendar" [size]="16"/>{{stamp(i.settings.opens)}} – {{stamp(i.settings.closes)}}</span>
-<span class="row"><mj-i n="time" [size]="16"/>{{i.settings.minutes}} 分钟 · {{i.settings.pause?'允许暂停':'不可暂停'}}</span></div>
-<div class="row between tile-foot"><span>@if(manage){{{i.entries}} 人参加 <strong>{{i.pending?i.pending+' 份待复核':''}}</strong>}@else if(i.score!=null){<strong>{{i.score}} 分</strong>}@else{<span class="muted">{{i.settings.leaderboard?'公布榜单':'仅本人可查分'}}</span>}</span><b class="row">{{action(i)}}<mj-i n="next" [size]="15"/></b></div>
-</a>
-}</div>@if(filtered.length>9){<nz-pagination class="pager" [nzTotal]="filtered.length" [nzPageSize]="9" [(nzPageIndex)]="page"/>}}
-@if(hall){<section class="guide"><h3>考试须知</h3><div class="tips">
-<div class="row"><mj-i n="shield"/><div><b>确认考试账号</b><p>内部考试按用户名或已验证邮箱匹配。</p></div></div>
-<div class="row"><mj-i n="time"/><div><b>留意截止时间</b><p>开始答题后计时，考试截止时自动收卷。</p></div></div>
-<div class="row"><mj-i n="pdf"/><div><b>准备答题纸</b><p>主观题请合并为一份 PDF，限 20 MB。</p></div></div>
-</div></section>}
-}@else if(!api.user){<nz-result nzStatus="info" nzTitle="登录后查看我的考试" nzSubTitle="用 Maggot IAM 登录，查看作答记录、成绩和排名。"><div nz-result-extra><a nz-button nzType="primary" [href]="api.login()">登录 Maggot IAM</a></div></nz-result>}
-@else{<nz-result nzStatus="403" nzTitle="需要教师权限"><div nz-result-extra><a routerLink="/">返回考试大厅</a></div></nz-result>}
+@if (allowed) {
+  <section [class]="hall ? 'hero' : 'page-head row between wrap'">
+    <div>
+      @if (hall) {
+        <div class="eyebrow"><span></span> MAGGOT JUDGE</div>
+      }
+      <h1>{{ title }}</h1>
+      <p>{{ intro }}</p>
+      @if (hall) {
+        <div class="row hero-actions">
+          @if (!api.user) {
+            <a nz-button nzType="primary" [href]="api.login()"
+              >登录 Maggot IAM <mj-i n="next" [size]="16"
+            /></a>
+          } @else {
+            <a nz-button nzType="primary" routerLink="/history">我的考试 <mj-i n="next" [size]="16" /></a>
+          }
+          @if (api.user?.teacher) {
+            <a nz-button routerLink="/manage/new"><mj-i n="plus" />创建考试</a>
+          }
+        </div>
+      }
+    </div>
+    @if (manage) {
+      <a nz-button nzType="primary" routerLink="/manage/new"><mj-i n="plus" /> 创建考试</a>
+    }
+    @if (hall) {
+      <img class="hero-art" src="/exam.svg" alt="" />
+    }
+  </section>
+  <div class="filters">
+    <nz-tabs [(nzSelectedIndex)]="index" (nzSelectedIndexChange)="page = 1" [nzAnimated]="false">
+      @for (tab of tabs; track tab; let i = $index) {
+        <nz-tab [nzTitle]="label"
+          ><ng-template #label
+            >{{ tab }}<span class="count">{{ count(i) }}</span></ng-template
+          ></nz-tab
+        >
+      }
+    </nz-tabs>
+    <div class="row search-group">
+      <div class="search">
+        <mj-i n="search" /><input
+          nz-input
+          type="search"
+          aria-label="搜索考试"
+          placeholder="搜索考试名称或教师"
+          [(ngModel)]="query"
+          (ngModelChange)="page = 1"
+        />
+      </div>
+      <button nz-button (click)="load()" aria-label="刷新" title="刷新" [nzLoading]="loading">
+        <mj-i n="refresh" [size]="16" />
+      </button>
+    </div>
+  </div>
+  @if (error) {
+    <section class="panel empty">
+      <p>{{ error }}</p>
+      <button nz-button (click)="load()">重新加载</button>
+    </section>
+  } @else if (loading) {
+    <nz-spin nzSimple nzSize="large" class="spinner" />
+  } @else if (!cards.length) {
+    <section class="panel empty">
+      <nz-empty [nzNotFoundContent]="nothing" [nzNotFoundFooter]="emptyActions" />
+      <ng-template #nothing
+        ><h3>
+          {{
+            index || query
+              ? '没有匹配的考试'
+              : manage
+                ? '还没有创建考试'
+                : hall
+                  ? '暂无可参加的考试'
+                  : '暂无考试记录'
+          }}
+        </h3>
+        <span class="muted">{{
+          index || query
+            ? '试试其他关键词，或切换考试状态。'
+            : manage
+              ? '上传试卷和答案 PDF，或从石库导入排版好的组卷。'
+              : hall
+                ? api.user
+                  ? '老师发布考试后，将在这里显示。'
+                  : '当前暂无公开考试。受邀考生请先登录对应账号。'
+                : '前往考试大厅选择一场考试。'
+        }}</span></ng-template
+      >
+      <ng-template #emptyActions>
+        @if (index || query) {
+          <button nz-button (click)="index = 0; query = ''; page = 1">清除筛选</button>
+        } @else if (!hall) {
+          <a nz-button [routerLink]="manage ? '/manage/new' : '/'">{{
+            manage ? '创建第一场考试' : '浏览考试'
+          }}</a>
+        }
+      </ng-template>
+    </section>
+  } @else {
+    <div class="tiles">
+      @for (i of cards; track i.id) {
+        <a class="panel tile" [routerLink]="link(i)">
+          <div class="row between">
+            <span class="muted row"
+              ><mj-i [n]="i.settings.private ? 'lock' : 'globe'" [size]="15" />{{
+                i.settings.private ? '内部考试' : '公开考试'
+              }}</span
+            ><span class="badge" [attr.data-status]="state(i)">{{ state(i) }}</span>
+          </div>
+          <div>
+            <h3>{{ i.settings.title }}</h3>
+            <span class="muted">{{ i.author }} · {{ i.total }} 道题</span>
+          </div>
+          <div class="stack small">
+            <span class="row"
+              ><mj-i n="calendar" [size]="16" />{{ stamp(i.settings.opens) }} –
+              {{ stamp(i.settings.closes) }}</span
+            >
+            <span class="row"
+              ><mj-i n="time" [size]="16" />{{ i.settings.minutes }} 分钟 ·
+              {{ i.settings.pause ? '允许暂停' : '不可暂停' }}</span
+            >
+          </div>
+          <div class="row between tile-foot">
+            <span>
+              @if (manage) {
+                {{ i.entries }} 人参加 <strong>{{ i.pending ? i.pending + ' 份待复核' : '' }}</strong>
+              } @else if (i.score != null) {
+                <strong>{{ i.score }} 分</strong>
+              } @else {
+                <span class="muted">{{ i.settings.leaderboard ? '公布榜单' : '仅本人可查分' }}</span>
+              }</span
+            ><b class="row">{{ action(i) }}<mj-i n="next" [size]="15" /></b>
+          </div>
+        </a>
+      }
+    </div>
+    @if (filtered.length > 9) {
+      <nz-pagination class="pager" [nzTotal]="filtered.length" [nzPageSize]="9" [(nzPageIndex)]="page" />
+    }
+  }
+  @if (hall) {
+    <section class="guide">
+      <h3>考试须知</h3>
+      <div class="tips">
+        <div class="row">
+          <mj-i n="shield" />
+          <div>
+            <b>确认考试账号</b>
+            <p>内部考试按用户名或已验证邮箱匹配。</p>
+          </div>
+        </div>
+        <div class="row">
+          <mj-i n="time" />
+          <div>
+            <b>留意截止时间</b>
+            <p>开始答题后计时，考试截止时自动收卷。</p>
+          </div>
+        </div>
+        <div class="row">
+          <mj-i n="pdf" />
+          <div>
+            <b>准备答题纸</b>
+            <p>主观题请合并为一份 PDF，限 20 MB。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  }
+} @else if (!api.user) {
+  <nz-result
+    nzStatus="info"
+    nzTitle="登录后查看我的考试"
+    nzSubTitle="用 Maggot IAM 登录，查看作答记录、成绩和排名。"
+    ><div nz-result-extra>
+      <a nz-button nzType="primary" [href]="api.login()">登录 Maggot IAM</a>
+    </div></nz-result
+  >
+} @else {
+  <nz-result nzStatus="403" nzTitle="需要教师权限"
+    ><div nz-result-extra><a routerLink="/">返回考试大厅</a></div></nz-result
+  >
+}

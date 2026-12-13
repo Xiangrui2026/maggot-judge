@@ -1,0 +1,256 @@
+<div class="rich-field" [class.fixed]="locked">
+  @if (label) {
+    <div class="row between wrap">
+      <span class="field-title">{{ label }}</span>
+      @if (!locked) {
+        <button type="button" class="textbtn" [attr.aria-label]="'编辑' + label" (click)="open()">
+          <mj-i n="edit" [size]="15" /> 编辑
+        </button>
+      }
+    </div>
+  }
+  <div
+    class="rich-preview"
+    [attr.role]="locked ? null : 'button'"
+    [attr.tabindex]="locked ? null : 0"
+    (click)="open()"
+    (keydown.enter)="open()"
+  >
+    @if (value) {
+      <mj-view [value]="value" [figures]="question?.figures" [exam]="exam" [preview]="!locked" />
+    } @else {
+      <span class="muted">{{ locked ? '未填写' : placeholder }}</span>
+    }
+  </div>
+</div>
+@if (active) {
+  <nz-modal
+    [nzVisible]="true"
+    [nzTitle]="label"
+    [nzWidth]="940"
+    nzOkText="应用修改"
+    nzCancelText="取消"
+    [nzMaskClosable]="false"
+    (nzAfterOpen)="init()"
+    (nzOnOk)="apply()"
+    (nzOnCancel)="close()"
+    nzClassName="rich-dialog"
+  >
+    <ng-container *nzModalContent>
+      <div class="tools row wrap" (mousedown)="$event.preventDefault()">
+        @if (!source) {
+          <button type="button" title="撤销 Ctrl+Z" (click)="editor?.chain()?.focus()?.undo()?.run()">
+            ↶
+          </button>
+          <button type="button" title="重做" (click)="editor?.chain()?.focus()?.redo()?.run()">↷</button>
+          <span></span>
+          <button
+            type="button"
+            title="加粗 Ctrl+B"
+            [class.on]="editor?.isActive('bold')"
+            (click)="editor?.chain()?.focus()?.toggleBold()?.run()"
+          >
+            <strong>B</strong>
+          </button>
+          <button
+            type="button"
+            title="斜体"
+            [class.on]="editor?.isActive('italic')"
+            (click)="editor?.chain()?.focus()?.toggleItalic()?.run()"
+          >
+            <i>I</i>
+          </button>
+          <button
+            type="button"
+            title="下划线"
+            [class.on]="editor?.isActive('underline')"
+            (click)="editor?.chain()?.focus()?.toggleUnderline()?.run()"
+          >
+            <u>U</u>
+          </button>
+          <button
+            type="button"
+            title="上标"
+            [class.on]="editor?.isActive('superscript')"
+            (click)="editor?.chain()?.focus()?.toggleSuperscript()?.run()"
+          >
+            x²
+          </button>
+          <button
+            type="button"
+            title="下标"
+            [class.on]="editor?.isActive('subscript')"
+            (click)="editor?.chain()?.focus()?.toggleSubscript()?.run()"
+          >
+            x₂
+          </button>
+          <span></span>
+          <button
+            type="button"
+            title="小标题"
+            [class.on]="editor?.isActive('heading')"
+            (click)="editor?.chain()?.focus()?.toggleHeading({ level: 3 })?.run()"
+          >
+            标题
+          </button>
+          <button
+            type="button"
+            title="项目列表"
+            [class.on]="editor?.isActive('bulletList')"
+            (click)="editor?.chain()?.focus()?.toggleBulletList()?.run()"
+          >
+            • 列表
+          </button>
+          <button
+            type="button"
+            title="有序列表"
+            [class.on]="editor?.isActive('orderedList')"
+            (click)="editor?.chain()?.focus()?.toggleOrderedList()?.run()"
+          >
+            1. 编号
+          </button>
+          <span></span>
+          <button type="button" (click)="editFormula()">∑ 公式</button>
+          <button type="button" (click)="askTable = true" [disabled]="editor?.isActive('table')">
+            <mj-i n="grid" [size]="14" /> 表格
+          </button>
+          @if (question) {
+            <button type="button" (click)="crop()">
+              <mj-i n="scan" [size]="15" /> {{ selectedImage ? '重新框选' : '截取原图' }}
+            </button>
+          }
+        }
+        @if (markdown) {
+          <button type="button" class="switch-mode" (click)="toggle()">
+            {{ source ? '富文本' : 'Markdown' }}
+          </button>
+        }
+      </div>
+      @if (!source && editor?.isActive('table')) {
+        <div class="tools table-tools row wrap" (mousedown)="$event.preventDefault()">
+          <button (click)="editor?.chain()?.focus()?.addRowAfter()?.run()">加一行</button
+          ><button (click)="editor?.chain()?.focus()?.addColumnAfter()?.run()">加一列</button>
+          <button (click)="editor?.chain()?.focus()?.toggleHeaderRow()?.run()">切换表头</button
+          ><button (click)="editor?.chain()?.focus()?.mergeOrSplit()?.run()">合并 / 拆分</button>
+          <button (click)="editor?.chain()?.focus()?.deleteRow()?.run()">删除行</button
+          ><button (click)="editor?.chain()?.focus()?.deleteColumn()?.run()">删除列</button>
+          <button class="danger" (click)="editor?.chain()?.focus()?.deleteTable()?.run()">删除表格</button>
+        </div>
+      }
+      <div class="prose-host" #mount [hidden]="source"></div>
+      @if (source) {
+        <textarea class="markdown" rows="14" nz-input [(ngModel)]="raw" aria-label="Markdown 源码"></textarea>
+      }
+      <p class="hint">
+        可粘贴电子表格，选中单元格可合并。双击公式可修改。{{
+          question ? '选择图片后可重新框选，按 Delete 移除。' : ''
+        }}
+      </p>
+      @if (issue && !cropping) {
+        <p class="danger">{{ issue }}</p>
+      }
+    </ng-container></nz-modal
+  >
+}
+@if (askTable) {
+  <nz-modal
+    [nzVisible]="true"
+    nzTitle="插入表格"
+    nzOkText="插入表格"
+    (nzOnCancel)="askTable = false"
+    (nzOnOk)="insertTable()"
+    ><ng-container *nzModalContent>
+      <div class="row">
+        <label>行数（含表头）<input nz-input type="number" min="1" max="50" [(ngModel)]="rowCount" /></label
+        ><label
+          >列数<input nz-input type="number" min="1" max="20" [(ngModel)]="colCount"
+        /></label></div></ng-container
+  ></nz-modal>
+}
+@if (equation) {
+  <nz-modal
+    [nzVisible]="true"
+    nzTitle="编辑公式"
+    nzOkText="插入公式"
+    [nzOkDisabled]="!formula.trim()"
+    (nzOnOk)="applyFormula()"
+    (nzOnCancel)="equation = false"
+    ><ng-container *nzModalContent>
+      <div class="stack">
+        <label
+          >LaTeX 公式<textarea
+            nz-input
+            rows="4"
+            [(ngModel)]="formula"
+            placeholder="如 x^2 或 \ce{H2O}，不需要 $ 符号"
+          ></textarea>
+        </label>
+        <label><input type="checkbox" [(ngModel)]="display" /> 独立成行</label>
+        <div class="note" [mjMath]="'$' + formula + '$'"></div></div></ng-container
+  ></nz-modal>
+}
+@if (cropping) {
+  <nz-modal
+    [nzVisible]="true"
+    nzTitle="截取试题原图"
+    [nzWidth]="860"
+    nzOkText="插入图片"
+    [nzOkLoading]="uploading"
+    [nzOkDisabled]="!ready || !loaded"
+    (nzOnOk)="cut()"
+    (nzOnCancel)="cropping = false"
+    [nzMaskClosable]="false"
+  >
+    <ng-container *nzModalContent
+      ><div class="stack">
+        <div class="row between wrap">
+          <div class="row">
+            <button nz-button (click)="setPage(page - 1)" [disabled]="page <= 1">上一页</button
+            ><span>第 {{ page }} 页{{ pages ? ' / ' + pages : '' }}</span
+            ><button nz-button (click)="setPage(page + 1)" [disabled]="page >= (pages || 50)">下一页</button>
+          </div>
+          <span class="muted">在下方拖动框选图片，保留图例和单位。</span>
+        </div>
+        <div class="crop-scroll">
+          <div
+            class="crop-stage"
+            (pointerdown)="begin($event)"
+            (pointermove)="move($event)"
+            (pointerup)="move($event); start = undefined"
+            (pointercancel)="start = undefined"
+          >
+            <img
+              [src]="src"
+              alt="试题原页"
+              draggable="false"
+              (load)="loaded = true"
+              (error)="failed = true"
+            />
+            @if (ready) {
+              <span
+                class="crop-box"
+                [style.left.%]="rect[0] / 10"
+                [style.top.%]="rect[1] / 10"
+                [style.width.%]="(rect[2] - rect[0]) / 10"
+                [style.height.%]="(rect[3] - rect[1]) / 10"
+              ></span>
+            }
+          </div>
+          @if (!loaded) {
+            <p class="center">{{ failed ? '原页加载失败，请检查页码并重试' : '正在加载原页…' }}</p>
+          }
+        </div>
+        <label
+          >图片说明（可选）<input
+            nz-input
+            maxlength="120"
+            [(ngModel)]="alt"
+            placeholder="如 实验装置示意图。请勿写入答案。"
+        /></label>
+        @if (issue) {
+          <p class="danger">{{ issue }}</p>
+        }
+      </div>
+    </ng-container></nz-modal
+  >
+}

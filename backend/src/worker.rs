@@ -31,6 +31,8 @@ struct Job {
     exam: String,
     target: String,
     tries: i64,
+    analysis_system: Option<String>,
+    previous_draft: Option<Data<Value>>,
 }
 pub async fn tick(s: &App) -> Result<bool> {
     let Some(j) = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE due<=? ORDER BY seq LIMIT 1")
@@ -59,12 +61,28 @@ pub async fn tick(s: &App) -> Result<bool> {
             } else {
                 "UPDATE attempts SET state='failed',error=?,version=version+1 WHERE id=? AND state='queued'"
             };
-            sqlx::query(query)
-                .bind(if j.exam == j.target {
+            let message = if let Some(previous) = j.previous_draft.as_ref() {
+                sqlx::query("UPDATE exams SET settings=?,paper_source=?,key_source=?,prompt_revision=? WHERE id=? AND state='analyzing'")
+                    .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
+                    .bind(previous["key"].as_str()).bind(previous["prompt"].as_i64())
+                    .bind(&j.exam).execute(&mut *tx).await?;
+                sqlx::query(
+                    "DELETE FROM documents WHERE exam=? AND slot IN ('new-paper','new-key')",
+                )
+                .bind(&j.exam)
+                .execute(&mut *tx)
+                .await?;
+                format!(
+                    "{}。已恢复上次保存的草稿和材料，请重新填写修改内容后重试。",
                     err.context("试卷解析").1
-                } else {
-                    err.1
-                })
+                )
+            } else if j.exam == j.target {
+                err.context("试卷解析").1
+            } else {
+                err.1
+            };
+            sqlx::query(query)
+                .bind(message)
                 .bind(&j.target)
                 .execute(&mut *tx)
                 .await?;
@@ -85,20 +103,54 @@ async fn pages(s: &App, j: &Job, slot: &str) -> Result<Vec<Vec<u8>>> {
     let data = pdf(&mut *s.db.acquire().await?, &j.exam, slot).await?;
     papers::images(s, &data).await
 }
+async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
+    Ok(sqlx::query_scalar(
+        "SELECT pdf FROM documents WHERE exam=? AND slot IN (?,?) ORDER BY (slot=?) LIMIT 1",
+    )
+    .bind(&j.exam)
+    .bind(slot)
+    .bind(format!("new-{slot}"))
+    .bind(slot)
+    .fetch_one(&s.db)
+    .await?)
+}
 async fn analyze(s: &App, j: &Job) -> Result<()> {
-    let paper = pages(s, j, "paper")
+    let raw = source(s, j, "paper").await?;
+    let (paper, tsv) = papers::render(s, &raw, true)
         .await
         .map_err(|e| e.context("试卷 PDF"))?;
-    let key = pages(s, j, "key")
+    drop(raw);
+
+    let (paper, layout) = tokio::task::spawn_blocking(move || {
+        layout::detect(&paper, &tsv).map(|layout| (paper, layout))
+    })
+    .await
+    .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
+    let key = papers::images(s, &source(s, j, "key").await?)
         .await
         .map_err(|e| e.context("答案 PDF"))?;
     let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
-    let qs = s
+    let mut qs = s
         .vault
         .analysis(&s.db)
         .await?
-        .analyze(&paper, &key, &e.settings.scoring)
+        .analyze(ai::AnalysisInput {
+            paper: &paper,
+            key: &key,
+            scoring: &e.settings.scoring,
+            note: &e.settings.parse_note,
+            system: j.analysis_system.as_deref().unwrap_or(prompts::DEFAULT),
+            layout: &layout,
+        })
         .await?;
+    drop(key);
+    layout::reconcile(&mut qs, &layout, paper.len())?;
+    let (qs, assets, paper) = tokio::task::spawn_blocking(move || {
+        figures::materialize(&paper, &mut qs).map(|assets| (qs, assets, paper))
+    })
+    .await
+    .map_err(|_| Error::unavailable("试卷配图处理时中断"))??;
+    validate_questions(&qs)?;
     let uncertain = qs
         .iter()
         .enumerate()
@@ -112,11 +164,16 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
         .collect::<Vec<_>>();
     let warning = if !uncertain.is_empty() {
         Some(format!(
-            "第 {} 题的分值或解析不明确，请在试题与评分中核对后发布。",
+            "第 {} 题的图表、分值或解析需要核对，请在「试题与评分」检查后发布。",
             uncertain.join("、")
         ))
     } else if e.settings.closes <= now() {
         Some("考试截止时间已过，请修改并发布。".to_string())
+    } else if e.settings.scaled() {
+        validate_scale(s, &e.settings, &qs)
+            .await
+            .err()
+            .map(|e| format!("满分试算未通过 · {}。请检查总分折算规则后重新解析。", e.1))
     } else {
         None
     };
@@ -125,13 +182,13 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     } else {
         "published"
     };
-    validate_questions(&qs)?;
-    check(
-        qs.iter()
-            .all(|q| q.page.is_none_or(|n| n as usize <= paper.len())),
-        "模型返回的原卷页码超出范围",
-    )?;
     let mut tx = write(s).await?;
+    if j.previous_draft.is_some() {
+        sqlx::query("UPDATE OR REPLACE documents SET slot=substr(slot,5) WHERE exam=? AND slot IN ('new-paper','new-key')")
+          .bind(&j.exam).execute(&mut *tx).await?;
+    }
+    figures::store_pages(&mut tx, &j.exam, &paper).await?;
+    figures::replace_assets(&mut tx, &j.exam, &assets).await?;
     set_questions(&mut tx, &j.exam, &qs).await?;
     sqlx::query(
         "UPDATE exams SET state=?,version=version+1,error=? WHERE id=? AND state='analyzing'",
@@ -144,6 +201,41 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     done(&mut tx, j.seq).await?;
     tx.commit().await?;
     Ok(())
+}
+// Catch impossible conversions before the first student locks the exam.
+async fn validate_scale(s: &App, settings: &Settings, questions: &[Question]) -> Result<()> {
+    let mut answers = Answers::new();
+    let mut marks = Marks::new();
+    for (i, q) in questions.iter().enumerate() {
+        let n = i as u32 + 1;
+        if q.written() {
+            marks.insert(
+                n,
+                Mark {
+                    points: q.points,
+                    comment: "满分试算".into(),
+                },
+            );
+        } else {
+            answers.insert(n, q.correct.clone());
+        }
+    }
+    let (_, _, rows) = breakdown(questions, &answers, &marks)?;
+    let calc = s
+        .vault
+        .calculator(&s.db)
+        .await?
+        .calculate(settings, &rows)
+        .await?;
+    calc.validate(settings)?;
+    check(
+        cents(calc.score) == cents(settings.max(questions)),
+        &format!(
+            "所有题全对时折算为 {} 分，设置的满分为 {} 分",
+            calc.score,
+            settings.max(questions)
+        ),
+    )
 }
 async fn grade(s: &App, j: &Job) -> Result<()> {
     let qs = questions(&mut *s.db.acquire().await?, &j.exam).await?;
@@ -175,7 +267,9 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
         let score = objective(&qs, &answers)?;
         sqlx::query("UPDATE attempts SET answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
     }
-    let marks = if written > 0 {
+    let marks = if let Some(marks) = a.proposed {
+        marks.0
+    } else if written > 0 {
         if !a.has_sheet {
             qs.iter()
                 .enumerate()
@@ -191,10 +285,11 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
                 })
                 .collect()
         } else {
+            let (labels, images) = figures::grading_images(s, &j.exam, &qs).await?;
             s.vault
                 .grading(&s.db)
                 .await?
-                .grade(&qs, &sheet)
+                .grade(&qs, &sheet, (&labels, &images))
                 .await
                 .map_err(|e| e.context("主观题评分"))?
         }

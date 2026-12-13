@@ -22,6 +22,8 @@ pub struct Settings {
     #[serde(default)]
     pub scoring: String,
     #[serde(default)]
+    pub parse_note: String,
+    #[serde(default)]
     pub precheck: bool,
     #[serde(default)]
     pub maximum: Option<f64>,
@@ -34,6 +36,11 @@ impl Settings {
         self.title = self.title.trim().into();
         self.rules = self.rules.trim().into();
         self.scoring = self.scoring.trim().into();
+        self.parse_note = self.parse_note.trim().into();
+        check(
+            self.parse_note.chars().count() <= 4000 && !self.parse_note.contains('\0'),
+            "本卷解析提示限 4000 字",
+        )?;
         check(
             self.scoring.chars().count() <= 12000,
             "逐题评分说明最多 12000 字",
@@ -105,6 +112,7 @@ impl Settings {
         value.as_object_mut().unwrap().remove("invites");
         value.as_object_mut().unwrap().remove("rules");
         value.as_object_mut().unwrap().remove("scoring");
+        value.as_object_mut().unwrap().remove("parse_note");
         value
     }
 }
@@ -134,6 +142,10 @@ pub struct Question {
     pub page: Option<u32>,
     #[serde(default)]
     pub uncertain: bool,
+    #[serde(default)]
+    pub notice: String,
+    #[serde(default)]
+    pub figures: Vec<crate::figures::Figure>,
 }
 pub type Answers = BTreeMap<u32, Vec<String>>;
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,7 +171,7 @@ impl Question {
         self.kind == Kind::Written
     }
     pub fn public(&self) -> serde_json::Value {
-        serde_json::json!({"kind":self.kind,"text":self.text,"options":self.options,"points":self.points,"partial":self.partial,"page":self.page})
+        serde_json::json!({"kind":self.kind,"text":self.text,"options":self.options,"points":self.points,"partial":self.partial,"page":self.page,"figures":self.figures})
     }
     fn selection(&self, a: &[String]) -> bool {
         !self.written()
@@ -170,6 +182,8 @@ impl Question {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        check(self.notice.len() <= 3000, "题目核对说明过长")?;
+        crate::figures::validate(self)?;
         check(
             !self.text.trim().is_empty() && self.text.len() <= 30000 && self.rubric.len() <= 30000,
             "题干不能为空，题干和评分说明各限 30000 字节",
