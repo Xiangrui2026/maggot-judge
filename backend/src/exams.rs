@@ -1,0 +1,216 @@
+use super::*;
+use crate::{auth::Viewer, db::*, domain::*};
+use axum::extract::{Multipart, Path, Query};
+use serde::Deserialize;
+use sqlx::types::Json as Data;
+
+#[derive(Deserialize)]
+pub struct Filter {
+    view: Option<String>,
+}
+pub async fn list(State(s): State<App>, Viewer(user): Viewer, Query(f): Query<Filter>) -> Reply {
+    let view = f.view.as_deref().unwrap_or("hall");
+    if view == "manage" {
+        user.as_ref().ok_or_else(Error::login)?.require_teacher()?
+    }
+    if view == "history" && user.is_none() {
+        return Err(Error::login());
+    }
+    let sub = user.as_ref().map(|u| u.sub.as_str()).unwrap_or_default();
+    let scope = match view {
+        "manage" => "e.owner=?",
+        "history" => "a.id IS NOT NULL",
+        "hall" => "e.state='published'",
+        _ => return Err(Error::bad("未知的考试列表")),
+    };
+    let query=format!("SELECT e.*,a.id AS aid,a.state AS progress,a.score AS grade,a.submitted AS handed,
+ (SELECT COUNT(*) FROM attempts b WHERE b.exam=e.id) AS entries,
+ (SELECT COUNT(*) FROM attempts b WHERE b.exam=e.id AND b.state IN ('review','failed')) AS pending,
+ (SELECT COUNT(*) FROM questions q WHERE q.exam=e.id) AS total
+ FROM exams e LEFT JOIN attempts a ON a.exam=e.id AND a.student=? WHERE {scope} ORDER BY e.created DESC");
+    let mut q = sqlx::query(&query).bind(sub);
+    if view == "manage" {
+        q = q.bind(sub)
+    }
+    let mut items = vec![];
+    use sqlx::{FromRow, Row};
+    for row in q.fetch_all(&s.db).await? {
+        let e = Exam::from_row(&row)?;
+        if view == "hall" && !e.admits(user.as_ref()) {
+            continue;
+        }
+        let mut item = e.summary();
+        item["total"] = json!(row.get::<i64, _>("total"));
+        item["attempt"] = json!(row.get::<Option<String>, _>("aid"));
+        item["progress"] = json!(row.get::<Option<String>, _>("progress"));
+        item["score"] = json!(row.get::<Option<i64>, _>("grade").map(units));
+        item["submitted"] = json!(row.get::<Option<i64>, _>("handed"));
+        if view == "manage" {
+            item["entries"] = json!(row.get::<i64, _>("entries"));
+            item["pending"] = json!(row.get::<i64, _>("pending"));
+        }
+        items.push(item);
+    }
+    Ok(Json(json!({"items":items,"now":now()})))
+}
+pub async fn detail(State(s): State<App>, Viewer(u): Viewer, Path(id): Path<String>) -> Reply {
+    let mut c = s.db.begin().await?;
+    let e = exam(&mut c, &id).await?;
+    let a = mine(
+        &mut c,
+        &id,
+        u.as_ref().map(|v| v.sub.as_str()).unwrap_or_default(),
+    )
+    .await?;
+    if !e.admits(u.as_ref()) && a.is_none() {
+        return Err(Error::missing());
+    }
+    let qs = questions(&mut c, &id).await?;
+    let mut out = e.summary();
+    out["attempt"] = json!(a.map(|a| a.summary()));
+    out["objective"] = json!(qs.iter().filter(|q| !q.written()).count());
+    out["written"] = json!(qs.iter().filter(|q| q.written()).count());
+    out["points"] = json!(units(qs.iter().map(|q| cents(q.points)).sum()));
+    out["now"] = json!(now());
+    Ok(Json(out))
+}
+pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
+    let mut c = s.db.begin().await?;
+    let e = exam(&mut c, &id).await?;
+    e.manage(&u)?;
+    let rows =
+        sqlx::query_as::<_, Attempt>("SELECT * FROM attempts WHERE exam=? ORDER BY started DESC")
+            .bind(&id)
+            .fetch_all(&mut *c)
+            .await?;
+    let mut out = e.summary();
+    out["settings"] = json!(e.settings);
+    out["paper"] = json!(e.paper_source);
+    out["key"] = json!(e.key_source);
+    out["error"] = json!(e.error);
+    out["questions"] = json!(questions(&mut c, &id).await?);
+    out["attempts"] = rows.iter().map(Attempt::for_teacher).collect();
+    out["now"] = json!(now());
+    Ok(Json(out))
+}
+#[derive(Deserialize)]
+struct NewExam {
+    settings: Settings,
+    paper: Option<String>,
+    key: Option<String>,
+}
+pub async fn create(State(s): State<App>, u: User, form: Multipart) -> Reply {
+    u.require_teacher()?;
+    let (mut input, mut files) = papers::parse::<NewExam>(form).await?;
+    input.settings.clean()?;
+    check(input.settings.closes > now(), "截止时间必须晚于当前时间")?;
+    let (paper, paper_src) =
+        papers::source(&s, &u, files.remove("paper"), input.paper, "questions").await?;
+    let (key, key_src) = papers::source(&s, &u, files.remove("key"), input.key, "answers").await?;
+    check(files.is_empty(), "存在多余文件")?;
+    let id = id();
+    let mut tx = write(&s).await?;
+    sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES(?,?,?,?,'analyzing',?,?,?)")
+ .bind(&id).bind(u.sub).bind(u.name).bind(Data(input.settings)).bind(now()).bind(paper_src).bind(key_src).execute(&mut *tx).await?;
+    put_pdf(&mut tx, &id, "paper", &paper).await?;
+    put_pdf(&mut tx, &id, "key", &key).await?;
+    enqueue(&mut tx, &id, &id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":id})))
+}
+#[derive(Deserialize)]
+pub struct Update {
+    pub version: i64,
+    pub settings: Settings,
+    pub questions: Option<Questions>,
+    pub publish: bool,
+}
+pub async fn save(
+    State(s): State<App>,
+    u: User,
+    Path(id): Path<String>,
+    Json(mut v): Json<Update>,
+) -> Reply {
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &id).await?;
+    e.manage(&u)?;
+    if v.version != e.version {
+        return Err(Error::conflict("试卷已更新，请刷新页面"));
+    }
+    v.settings.clean()?;
+    check(e.state != "analyzing", "正在解析试卷")?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE exam=?")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count > 0 {
+        check(
+            v.publish
+                && v.questions.is_none()
+                && v.settings.opens == e.settings.opens
+                && v.settings.minutes == e.settings.minutes
+                && v.settings.closes == e.settings.closes
+                && v.settings.pause == e.settings.pause
+                && v.settings.private == e.settings.private
+                && e.settings
+                    .invites
+                    .iter()
+                    .all(|n| v.settings.invites.contains(n)),
+            "已有答卷，只能修改名称、说明、榜单设置或追加名单",
+        )?;
+    } else {
+        if v.publish {
+            check(v.settings.closes > now(), "截止时间已过，请更改时间")?
+        }
+        if let Some(qs) = &v.questions {
+            validate_questions(qs)?;
+            set_questions(&mut tx, &id, qs).await?
+        }
+        if v.publish {
+            validate_questions(&questions(&mut tx, &id).await?)?
+        }
+    }
+    sqlx::query("UPDATE exams SET settings=?,state=?,version=version+1,error=NULL WHERE id=?")
+        .bind(Data(v.settings))
+        .bind(if v.publish { "published" } else { "draft" })
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":id})))
+}
+pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &id).await?;
+    e.manage(&u)?;
+    check(
+        matches!(e.state.as_str(), "draft" | "failed"),
+        "只能删除未发布的草稿",
+    )?;
+    sqlx::query("DELETE FROM exams WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn retry(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &id).await?;
+    e.manage(&u)?;
+    check(e.state == "failed", "只能重试失败的任务")?;
+    sqlx::query("UPDATE exams SET state='analyzing',error=NULL,version=version+1 WHERE id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    enqueue(&mut tx, &id, &id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn bank(State(s): State<App>, u: User) -> Reply {
+    u.require_teacher()?;
+    let rows=sqlx::query_as::<_,(String,String,i64,Data<Question>)>("SELECT e.id,json_extract(e.settings,'$.title'),q.number,q.item FROM questions q JOIN exams e ON q.exam=e.id WHERE e.owner=? AND json_extract(q.item,'$.kind')='written' ORDER BY e.created DESC,q.number").bind(&u.sub).fetch_all(&s.db).await?;
+    Ok(Json(
+        json!({"items":rows.into_iter().map(|(id,title,n,q)|json!({"exam":id,"title":title,"number":n,"question":q})).collect::<Vec<_>>()}),
+    ))
+}

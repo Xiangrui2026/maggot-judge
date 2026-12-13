@@ -1,0 +1,352 @@
+use super::*;
+use crate::{db::*, domain::*};
+use axum::extract::{Multipart, Path};
+use serde::Deserialize;
+use sqlx::types::Json as Data;
+
+pub async fn start(State(s): State<App>, u: User, Path(eid): Path<String>) -> Reply {
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &eid).await?;
+    if !e.admits(Some(&u)) {
+        return Err(Error::missing());
+    }
+    if let Some(a) = mine(&mut tx, &eid, &u.sub).await? {
+        return Ok(Json(a.summary()));
+    }
+    let t = now();
+    check(e.available(t), "当前不在考试开放时间内")?;
+    let deadline = e.settings.closes.min(t + e.settings.minutes * 60);
+    let aid = id();
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES(?,?,?,?,0,'running',?,?)")
+ .bind(&aid).bind(eid).bind(u.sub).bind(u.name).bind(t).bind(deadline).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":aid})))
+}
+
+fn visible(a: &Attempt, e: &Exam, u: &User) -> Result<()> {
+    if a.student == u.sub && e.admits(Some(u)) {
+        Ok(())
+    } else {
+        Err(Error::missing())
+    }
+}
+pub async fn detail(State(s): State<App>, u: User, Path(aid): Path<String>) -> Reply {
+    let mut tx = s.db.begin().await?;
+    let a = attempt(&mut tx, &aid).await?;
+    let e = exam(&mut tx, &a.exam).await?;
+    visible(&a, &e, &u)?;
+    let t = now();
+    let mut out = a.summary();
+    out["exam"] = e.summary();
+    out["now"] = json!(t);
+    if a.expired(&e, t) {
+        out["state"] = json!("queued");
+    } else if a.state == "running" {
+        out["questions"] = questions(&mut tx, &a.exam)
+            .await?
+            .iter()
+            .map(Question::public)
+            .collect();
+        out["answers"] = json!(a.answers);
+    }
+    Ok(Json(out))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Save,
+    Pause,
+    Resume,
+    Submit,
+}
+#[derive(Deserialize)]
+pub struct Change {
+    version: i64,
+    action: Action,
+    answers: Answers,
+}
+pub async fn action(
+    State(s): State<App>,
+    u: User,
+    Path(aid): Path<String>,
+    Json(v): Json<Change>,
+) -> Reply {
+    let mut tx = write(&s).await?;
+    let a = attempt(&mut tx, &aid).await?;
+    let e = exam(&mut tx, &a.exam).await?;
+    visible(&a, &e, &u)?;
+    a.check_version(v.version)?;
+    let t = now();
+    check(
+        a.active() && !a.expired(&e, t),
+        "答题已结束，系统将按最后保存的内容收卷",
+    )?;
+    if matches!(v.action, Action::Resume) {
+        let paused = a.paused_at.ok_or_else(|| Error::bad("当前没有暂停"))?;
+        let end = resumed_deadline(a.deadline, paused, t, e.settings.closes);
+        sqlx::query("UPDATE attempts SET state='running',deadline=?,paused_at=NULL,version=version+1 WHERE id=?")
+  .bind(end).bind(&aid).execute(&mut *tx).await?;
+    } else {
+        check(a.state == "running", "请先继续考试")?;
+        let qs = questions(&mut tx, &e.id).await?;
+        let points = objective(&qs, &v.answers)?;
+        match v.action {
+            Action::Submit => {
+                check(
+                    a.has_sheet || !qs.iter().any(Question::written),
+                    "请先上传主观题答题纸 PDF",
+                )?;
+                finish(&mut tx, &a, &qs, &v.answers, points, t).await?;
+            }
+            Action::Pause | Action::Save => {
+                let pause = matches!(v.action, Action::Pause);
+                check(!pause || e.settings.pause, "本场考试禁止暂停")?;
+                sqlx::query("UPDATE attempts SET answers=?,state=?,paused_at=?,version=version+1 WHERE id=?")
+    .bind(Data(v.answers)).bind(if pause{"paused"}else{"running"}).bind(pause.then_some(t)).bind(&aid).execute(&mut *tx).await?;
+            }
+            Action::Resume => unreachable!(),
+        }
+    }
+    let updated = attempt(&mut tx, &aid).await?;
+    tx.commit().await?;
+    Ok(Json(updated.summary()))
+}
+async fn finish(
+    c: &mut SqliteConnection,
+    a: &Attempt,
+    qs: &[Question],
+    answers: &Answers,
+    points: i64,
+    t: i64,
+) -> Result<()> {
+    let written = qs.iter().any(Question::written);
+    // A timed-out missing sheet still needs teacher confirmation of a zero.
+    let state = if !written {
+        "graded"
+    } else if a.has_sheet {
+        "queued"
+    } else {
+        "review"
+    };
+    sqlx::query("UPDATE attempts SET answers=?,state=?,objective=?,submitted=?,score=?,version=version+1 WHERE id=?")
+ .bind(Data(answers)).bind(state).bind(points).bind(t).bind((!written).then_some(points)).bind(&a.id).execute(&mut *c).await?;
+    if state == "queued" {
+        enqueue(c, &a.exam, &a.id).await?
+    }
+    Ok(())
+}
+
+pub async fn expire(s: &App) -> Result<()> {
+    let ids:Vec<String>=sqlx::query_scalar("SELECT a.id FROM attempts a JOIN exams e ON e.id=a.exam WHERE (a.state='running' AND a.deadline<=?) OR (a.state='paused' AND json_extract(e.settings,'$.closes')<=?) LIMIT 100").bind(now()).bind(now()).fetch_all(&s.db).await?;
+    for id in ids {
+        let mut tx = write(s).await?;
+        let a = attempt(&mut tx, &id).await?;
+        let e = exam(&mut tx, &a.exam).await?;
+        if !a.expired(&e, now()) {
+            continue;
+        }
+        let qs = questions(&mut tx, &a.exam).await?;
+        let points = objective(&qs, &a.answers)?;
+        let end = if a.state == "paused" {
+            e.settings.closes
+        } else {
+            a.deadline.min(e.settings.closes)
+        };
+        finish(&mut tx, &a, &qs, &a.answers, points, end).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+pub struct FileVersion {
+    version: i64,
+}
+async fn sheet_file<T: serde::de::DeserializeOwned>(
+    s: &App,
+    form: Multipart,
+) -> Result<(T, Vec<u8>)> {
+    let (v, mut files) = papers::parse(form).await?;
+    let data = files
+        .remove("sheet")
+        .ok_or_else(|| Error::bad("请选择答题纸"))?;
+    check(files.is_empty(), "每份答卷只能上传一个 PDF")?;
+    papers::validate(s, &data).await?;
+    Ok((v, data))
+}
+pub async fn sheet(
+    State(s): State<App>,
+    u: User,
+    Path(aid): Path<String>,
+    form: Multipart,
+) -> Reply {
+    {
+        let mut c = s.db.acquire().await?;
+        let a = attempt(&mut c, &aid).await?;
+        let e = exam(&mut c, &a.exam).await?;
+        visible(&a, &e, &u)?;
+        check(
+            a.state == "running"
+                && !a.expired(&e, now())
+                && questions(&mut c, &a.exam)
+                    .await?
+                    .iter()
+                    .any(Question::written),
+            "当前不能上传答题纸",
+        )?;
+    }
+    let (v, data) = sheet_file::<FileVersion>(&s, form).await?;
+    let mut tx = write(&s).await?;
+    let a = attempt(&mut tx, &aid).await?;
+    let e = exam(&mut tx, &a.exam).await?;
+    visible(&a, &e, &u)?;
+    a.check_version(v.version)?;
+    check(
+        a.state == "running" && !a.expired(&e, now()),
+        "答题已结束或暂停",
+    )?;
+    put_pdf(&mut tx, &a.exam, &aid, &data).await?;
+    sqlx::query("UPDATE attempts SET has_sheet=1,version=version+1 WHERE id=?")
+        .bind(&aid)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"version":a.version+1})))
+}
+#[derive(Deserialize)]
+struct Import {
+    handle: String,
+}
+pub async fn import(
+    State(s): State<App>,
+    u: User,
+    Path(eid): Path<String>,
+    form: Multipart,
+) -> Reply {
+    u.require_teacher()?;
+    exam(&mut *s.db.acquire().await?, &eid).await?.manage(&u)?;
+    let (v, data) = sheet_file::<Import>(&s, form).await?;
+    let person = auth::student(&s, &v.handle).await?;
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &eid).await?;
+    e.manage(&u)?;
+    check(
+        e.admits(Some(&person)),
+        "请先发布考试，并确认该考生在名单内",
+    )?;
+    if mine(&mut tx, &eid, &person.sub).await?.is_some() {
+        return Err(Error::conflict("该考生已有答卷，不会覆盖"));
+    }
+    let aid = id();
+    let t = now();
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,submitted,has_sheet) VALUES(?,?,?,?,1,'queued',?,?,?,1)")
+ .bind(&aid).bind(&eid).bind(person.sub).bind(person.name).bind(t).bind(t).bind(t).execute(&mut *tx).await?;
+    put_pdf(&mut tx, &eid, &aid, &data).await?;
+    enqueue(&mut tx, &eid, &aid).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":aid})))
+}
+pub async fn inspect(State(s): State<App>, u: User, Path(aid): Path<String>) -> Reply {
+    let mut tx = s.db.begin().await?;
+    let a = attempt(&mut tx, &aid).await?;
+    let e = exam(&mut tx, &a.exam).await?;
+    e.manage(&u)?;
+    check(!a.active(), "该学生尚未交卷")?;
+    let mut out = a.for_teacher();
+    out["exam"] = e.summary();
+    out["questions"] = json!(questions(&mut tx, &e.id).await?);
+    out["answers"] = json!(a.answers);
+    out["proposed"] = json!(a.proposed);
+    out["reviewed"] = json!(a.reviewed);
+    Ok(Json(out))
+}
+#[derive(Deserialize)]
+pub struct Review {
+    version: i64,
+    marks: Marks,
+    answers: Answers,
+}
+pub async fn review(
+    State(s): State<App>,
+    u: User,
+    Path(aid): Path<String>,
+    Json(v): Json<Review>,
+) -> Reply {
+    let mut tx = write(&s).await?;
+    let a = attempt(&mut tx, &aid).await?;
+    exam(&mut tx, &a.exam).await?.manage(&u)?;
+    a.check_version(v.version)?;
+    check(
+        matches!(a.state.as_str(), "review" | "failed" | "graded"),
+        "请等待阅卷结束",
+    )?;
+    let qs = questions(&mut tx, &a.exam).await?;
+    check(
+        a.imported || v.answers == a.answers.0,
+        "在线提交的客观题选项不可修改",
+    )?;
+    let points = objective(&qs, &v.answers)?;
+    let total = points + subjective(&qs, &v.marks)?;
+    sqlx::query(
+        "INSERT INTO reviews(attempt,teacher,saved,answers,marks,score) VALUES(?,?,?,?,?,?)",
+    )
+    .bind(&aid)
+    .bind(u.sub)
+    .bind(now())
+    .bind(Data(&v.answers))
+    .bind(Data(&v.marks))
+    .bind(total)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE attempts SET state='graded',score=?,objective=?,answers=?,reviewed=?,version=version+1,error=NULL WHERE id=?")
+ .bind(total).bind(points).bind(Data(v.answers)).bind(Data(v.marks)).bind(&aid).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"score":units(total)})))
+}
+pub async fn retry(State(s): State<App>, u: User, Path(aid): Path<String>) -> Reply {
+    let mut tx = write(&s).await?;
+    let a = attempt(&mut tx, &aid).await?;
+    exam(&mut tx, &a.exam).await?.manage(&u)?;
+    check(a.state == "failed", "只能重试失败的任务")?;
+    sqlx::query("UPDATE attempts SET state='queued',error=NULL,version=version+1 WHERE id=?")
+        .bind(&aid)
+        .execute(&mut *tx)
+        .await?;
+    enqueue(&mut tx, &a.exam, &aid).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn results(State(s): State<App>, u: User, Path(eid): Path<String>) -> Reply {
+    let mut c = s.db.begin().await?;
+    let e = exam(&mut c, &eid).await?;
+    let a = mine(&mut c, &eid, &u.sub)
+        .await?
+        .ok_or_else(Error::missing)?;
+    let mut out = a.summary();
+    out["exam"] = e.summary();
+    let qs = questions(&mut c, &eid).await?;
+    out["max"] = json!(units(qs.iter().map(|q| cents(q.points)).sum()));
+    if let Some(score) = a.score {
+        let rank: i64 = sqlx::query_scalar(
+            "SELECT 1+COUNT(*) FROM attempts WHERE exam=? AND state='graded' AND score>?",
+        )
+        .bind(&eid)
+        .bind(score)
+        .fetch_one(&mut *c)
+        .await?;
+        out["rank"] = json!(rank);
+        out["objective"] = json!(a.objective.map(units));
+        if now() >= e.settings.closes {
+            out["marks"] = json!(a.reviewed);
+        }
+        if e.settings.leaderboard {
+            let board=sqlx::query_as::<_,(String,i64,i64,bool)>("SELECT name,score,rank() OVER (ORDER BY score DESC),student=? FROM attempts WHERE exam=? AND state='graded' ORDER BY score DESC,name").bind(&u.sub).bind(&eid).fetch_all(&mut *c).await?;
+            out["board"] = board
+                .into_iter()
+                .map(
+                    |(name, n, rank, me)| json!({"name":name,"score":units(n),"rank":rank,"me":me}),
+                )
+                .collect();
+        }
+    }
+    Ok(Json(out))
+}
