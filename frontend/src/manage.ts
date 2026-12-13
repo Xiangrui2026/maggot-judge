@@ -1,0 +1,137 @@
+import {NzQRCodeModule} from 'ng-zorro-antd/qr-code';
+import {NgTemplateOutlet} from '@angular/common';
+import {Component,inject,OnDestroy} from '@angular/core';
+import {FormsModule} from '@angular/forms';
+import {Router,RouterLink,ActivatedRoute} from '@angular/router';
+import {NzAlertModule} from 'ng-zorro-antd/alert';
+import {NzUploadModule,NzUploadFile} from 'ng-zorro-antd/upload';
+import {NzButtonModule} from 'ng-zorro-antd/button';
+import {NzDatePickerModule} from 'ng-zorro-antd/date-picker';
+import {NzFormModule} from 'ng-zorro-antd/form';
+import {NzInputModule} from 'ng-zorro-antd/input';
+import {NzInputNumberModule} from 'ng-zorro-antd/input-number';
+import {NzModalModule} from 'ng-zorro-antd/modal';
+import {NzRadioModule} from 'ng-zorro-antd/radio';
+import {NzSelectModule} from 'ng-zorro-antd/select';
+import {NzSpinModule} from 'ng-zorro-antd/spin';
+import {NzSwitchModule} from 'ng-zorro-antd/switch';
+import {NzStepsModule} from 'ng-zorro-antd/steps';
+import {NzTableModule} from 'ng-zorro-antd/table';
+import {NzTabsModule} from 'ng-zorro-antd/tabs';
+import {Icon,Api,Exam,Settings,Attempt,stamp,stage,statuses,total,data,PdfViewer} from './ui';
+import {Editor} from './editor';
+type Slot='paper'|'key';
+interface Render{id:string;title:string;has_answers:boolean;download_until_ms:number}
+interface Batch{file:File;handle:string;state:string;ok:boolean}
+@Component({selector:'mj-manage',imports:[NzQRCodeModule,NgTemplateOutlet,Icon,FormsModule,RouterLink,Editor,PdfViewer,NzAlertModule,NzUploadModule,NzButtonModule,NzDatePickerModule,NzFormModule,NzInputModule,NzInputNumberModule,NzModalModule,NzRadioModule,NzSelectModule,NzSpinModule,NzSwitchModule,NzStepsModule,NzTableModule,NzTabsModule],templateUrl:'./manage.html'})
+export class Manage implements OnDestroy{
+ api=inject(Api);router=inject(Router);route=inject(ActivatedRoute);id=this.route.snapshot.params['id']||'';
+ exam?:Exam;tab=0;stage=stage;stamp=stamp;statuses=statuses;total=total;
+ error='';loading=true;busy=false;gone=false;timer=0;preview:Slot|null=null;
+ renders:Render[]=[];shikuError='';slots:Slot[]=['paper','key'];
+ source={paper:'upload',key:'upload'};files:Record<Slot,File|null>={paper:null,key:null};jobs:Record<Slot,string|null>={paper:null,key:null};
+ opens=new Date(Math.floor(this.api.now()/60)*60000);closes=new Date(this.opens.getTime()+7*86400000);
+ settings:Settings={title:'',description:'',opens:0,closes:0,minutes:90,private:false,invites:[],pause:true,leaderboard:false,scoring:"",rules:"",maximum:null,precheck:false,reports_early:false};
+ names='';batch:Batch[]=[];uploading=false;query='';pendingOnly=false;bulk=false;
+ sharing=false;fix=false;shareUrl=location.origin+'/exam/'+this.id;
+ action:''|'publish'|'remove'|'withdraw'|'import'='';
+ get url(){return '/exams/'+this.id}
+ get locked(){return !!this.exam?.attempts.length}
+ get live(){return this.exam?.state==='published'}
+ get pending(){return (this.exam?.attempts||[]).filter(a=>['review','failed'].includes(a.state)).length}
+ get attempts(){return (this.exam?.attempts||[]).filter(a=>a.name.toLowerCase().includes(this.query.toLowerCase())&&(!this.pendingOnly||['review','failed'].includes(a.state)))}
+ get ranking(){
+ let rank=0;
+ return (this.exam?.attempts||[]).filter(a=>a.state==='graded'&&a.score!=null).sort((a,b)=>b.score!-a.score!||a.name.localeCompare(b.name)).map((a,i,rows)=>{if(!i||a.score!==rows[i-1].score)rank=i+1;return {...a,rank}})
+ }
+ get ready(){return this.batch.filter(i=>!i.ok).length}
+ constructor(){
+  if(!this.api.user?.teacher){this.loading=false;this.error='需要 IAM 教师权限';return}
+  if(this.id)void this.load(true);else{this.loading=false;void this.shiku()}
+ }
+ ngOnDestroy(){this.gone=true;clearTimeout(this.timer)}
+ async load(first=false){
+  clearTimeout(this.timer);
+  try{
+   const e=await this.api.get<Exam>(this.url+'/manage');if(this.gone)return;
+   if(first||this.exam?.state==='analyzing'){
+    this.settings=structuredClone(e.settings);this.names=e.settings.invites.join('\n');
+    this.opens=new Date(this.settings.opens*1000);this.closes=new Date(this.settings.closes*1000);
+    this.tab=e.state==='published'?2:0;
+   }
+   if(first||!this.exam||this.exam.state==='analyzing')this.exam=e;
+   else this.exam.attempts=e.attempts;
+   this.error='';
+   if(e.state==='analyzing'||(e.state==='published'&&this.tab===2))this.timer=window.setTimeout(()=>this.load(),e.state==='analyzing'?3600:12000)
+  }catch(e){this.error=this.api.message(e)}finally{this.loading=false}
+ }
+ async shiku(){
+  try{this.renders=(await this.api.get<{items:Render[]}>('/shiku')).items;this.shikuError=''}
+  catch(e){this.shikuError=this.api.message(e)}
+ }
+ valid(file:File){
+  if(!file.name.toLowerCase().endsWith('.pdf')||file.size>20*1024*1024){this.api.fail(new Error('请选择 20 MB 以内的 PDF'));return false}
+  return true
+ }
+ choose=(slot:Slot)=>(item:NzUploadFile)=>{const file=item.originFileObj||item as unknown as File;if(this.valid(file))this.files[slot]=file;return false};
+ batchAdd=(item:NzUploadFile)=>{const file=item.originFileObj||item as unknown as File;
+ if(!this.valid(file))return false;
+ if(this.batch.some(b=>b.file.name===file.name)){this.api.fail(new Error('文件名重复：'+file.name+'。请重命名后再添加。'));return false}
+ this.batch.push({file,handle:file.name.replace(/\.pdf$/i,''),state:'待上传',ok:false});return false};
+ prepare(){
+  const s=this.settings;s.invites=this.names.split(/[\n,;，；\r]+/).map(v=>v.trim()).filter(Boolean);
+  if(s.rules.trim()&&(!s.maximum||s.maximum<=0)){this.api.fail(new Error('填写折算规则后，请指定折算后满分'));return false}
+  s.opens=this.locked?s.opens:Math.floor(this.opens?.getTime()/1000);s.closes=this.locked?s.closes:Math.floor(this.closes?.getTime()/1000);
+  if(!s.title.trim()||!s.opens||!s.closes||s.closes<=s.opens||!Number.isInteger(s.minutes)||s.minutes<1||s.minutes>1440||s.private&&!s.invites.length){
+   this.api.fail(new Error('请检查考试名称、开放时间、时长和内部名单'));return false
+  }
+  return true
+ }
+ async create(){
+  if(!this.prepare())return;
+  const meta:{settings:Settings;paper?:string;key?:string}={settings:this.settings};const files:Record<string,File>={};
+  for(const slot of this.slots){
+   if(this.source[slot]==='upload'&&this.files[slot])files[slot]=this.files[slot]!;
+   else if(this.source[slot]==='shiku'&&this.jobs[slot])meta[slot]=this.jobs[slot]!;
+   else {this.api.fail(new Error('请补充'+(slot==='paper'?'试题卷':'参考答案')));return}
+  }
+  this.busy=true;
+  try{const r=await this.api.post<{id:string}>('/exams',data(meta,files));await this.router.navigate(['/manage',r.id])}
+  catch(e){this.api.fail(e)}finally{this.busy=false}
+ }
+ async save(publish:boolean){
+  if(!this.exam||!this.prepare()){this.tab=1;return}
+  if(!this.locked&&!this.exam.questions.length){this.tab=0;this.api.fail(new Error('请先添加题目'));return}
+  this.busy=true;const tab=this.tab;
+  try{await this.api.put(this.url,{settings:this.settings,version:this.exam.version,questions:this.locked?undefined:this.exam.questions,publish});
+   this.api.note(publish?'已保存并发布':'草稿已保存');await this.load(true);if(!publish&&tab===1)this.tab=1;window.scrollTo(0,0)
+  }catch(e){this.api.fail(e)}finally{this.busy=false}
+ }
+ async confirm(){
+  const kind=this.action;this.action='';
+  if(kind==='publish'||kind==='withdraw')await this.save(kind==='publish');
+  if(kind==='import')await this.importAll();
+  if(kind==='remove'){try{await this.api.request(this.url,'DELETE');await this.router.navigate(['/manage'])}catch(e){this.api.fail(e)}}
+ }
+ async retry(a?:Attempt){
+  if(!a&&!this.prepare())return;
+  this.busy=true;
+  try{await this.api.post((a?'/attempts/'+a.id:this.url)+'/retry',a?{}:data({settings:this.settings,version:this.exam!.version},this.files));this.files={paper:null,key:null};this.fix=false;await this.load(!a)}
+  catch(e){this.api.fail(e)}finally{this.busy=false}
+ }
+ async importAll(){
+  if(this.uploading)return;
+  const handles=this.batch.map(i=>i.handle.trim().toLowerCase());
+  if(handles.includes('')||new Set(handles).size!==handles.length){this.api.fail(new Error('请为每份 PDF 填写不同的用户名或邮箱'));return}
+  this.uploading=true;
+  for(const row of this.batch){
+   if(row.ok||this.gone)continue;row.state='上传中';
+   try{await this.api.post(this.url+'/import',data({handle:row.handle.trim()},{sheet:row.file}));row.ok=true;row.state='已排队'}
+   catch(e){row.state=this.api.message(e)}
+  }
+  this.uploading=false;await this.load();if(!this.ready){this.api.note('答卷已全部登记');this.bulk=false;this.batch=[]}
+ }
+ async share(full=false){const s=this.exam!.settings;
+ const text=full?[s.title,stamp(s.opens,true)+' 至 '+stamp(s.closes,true),'考试时长 '+s.minutes+' 分钟。'+(s.private?'请使用受邀 IAM 账号登录。':'请使用 IAM 登录。'),this.shareUrl].join('\n'):this.shareUrl;
+ try{await navigator.clipboard.writeText(text);this.api.note(full?'已复制邀请文字':'已复制考试链接')}catch{this.api.fail(new Error('请选中链接手动复制'))}}
+}

@@ -1,0 +1,4 @@
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl poppler-utils fonts-liberation fonts-wqy-zenhei && rm -rf /var/lib/apt/lists/*
+USER 10001:10001
+ENTRYPOINT ["/app/judge"]

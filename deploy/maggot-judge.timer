@@ -1,0 +1,10 @@
+[Unit]
+Description=Update Maggot Judge
+
+[Timer]
+OnBootSec=25s
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply tested Maggot Judge releases and reconcile HTTPS ingress
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/maggot-judge
+ExecStart=/bin/bash /opt/maggot-judge/promote.sh
+TimeoutStartSec=480

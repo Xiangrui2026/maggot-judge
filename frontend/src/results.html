@@ -1,0 +1,25 @@
+<a routerLink="/history" class="back"><mj-i n="back"/>我的考试</a>
+@if(error){<section class="panel empty"><p>{{error}}</p><button nz-button (click)="load()">重新加载</button></section>}
+@else if(r;as s){<div class="page-head row between wrap"><div><h1>{{s.exam.settings.title}}</h1><p>{{s.submitted?'交卷于 '+stamp(s.submitted,true):'考试记录'}}</p></div><button nz-button (click)="load()" [nzLoading]="loading"><mj-i n="refresh"/>刷新</button></div>
+@if(s.state==='graded'){
+<section class="panel stats results"><div><span>考试总分</span><b>{{s.score}} <small>/ {{s.max}}</small></b></div>
+<div><span>客观题</span><b>{{s.objective}}</b></div><div><span>主观题</span><b>{{s.written|number:'1.0-2'}}</b></div><div><span>当前名次</span><b>#{{s.rank}}</b></div></section>
+<p class="hint">{{s.board?'本场公布匿名榜单。':'本场不公布榜单，仅本人可查看成绩和名次。'}}排名按已出分答卷计算，同分并列。{{!s.report?'逐题分析将在考试截止后显示。':''}}</p>
+@if(s.calculation;as calc){<section class="panel stack">
+<h2>分数折算 · 原始分 {{s.raw}} → {{calc.score}} 分</h2>
+@for(part of calc.parts;track $index){<div class="row between"><span>{{part.label}}</span><b>{{part.points}} 分</b></div>}
+<div class="note pre" [mjMath]="calc.explanation"></div></section>}
+@if(s.report;as report){<section class="panel stack"><h2>逐题分析报告</h2>
+@for(row of report;track row.number){
+<article class="report"><div class="row between wrap"><b>第 {{row.number}} 题 · {{kinds[row.question.kind]}}</b><span class="badge" [attr.data-status]="row.points===row.question.points?'已出分':'待复核'">{{row.points}} / {{row.question.points}} 分</span></div>
+<div class="stem" [mjMath]="row.question.text"></div>
+@if(row.correct){@for(opt of row.question.options;track $index;let j=$index){<p class="pre"><b>{{letter(j)}}. </b><span [mjMath]="opt"></span></p>}
+<p class="hint">我的选择 <b>{{row.answer.join('、')||'未作答'}}</b> · 正确答案 <b>{{row.correct.join('、')}}</b></p>}
+<div class="note pre" [mjMath]="row.comment||'暂无分析'"></div></article>}
+</section>}
+@if(s.board){<section class="panel stack"><h2><mj-i n="trophy"/> 匿名成绩榜单</h2><nz-table #table [nzData]="s.board" [nzHideOnSinglePage]="true" nzSize="middle"><thead><tr><th>名次</th><th>标记</th><th>分数</th></tr></thead>
+<tbody>@for(row of table.data;track $index){<tr [class.mine]="row.me"><td>{{row.rank}}</td><td>{{row.me?'我':'—'}}</td><td>{{row.score}}</td></tr>}</tbody></nz-table></section>}
+}@else if((s.state==='running'||s.state==='paused')&&s.exam.settings.closes>api.now()&&(s.state==='paused'||s.deadline>api.now())){
+<a nz-button nzType="primary" [routerLink]="['/sit',s.id]">继续考试</a>
+}@else{<section class="panel"><nz-result nzStatus="success" nzTitle="答卷已提交" [nzSubTitle]="s.state==='queued'?'正在排队阅卷，出分后本页将自动更新。':'等待教师复核，稍后可在「我的考试」查看成绩。'"><div nz-result-extra><a nz-button routerLink="/history">返回我的考试</a></div></nz-result></section>}
+}@else{<nz-spin nzSimple class="spinner"/>}

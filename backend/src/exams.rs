@@ -70,7 +70,7 @@ pub async fn detail(State(s): State<App>, Viewer(u): Viewer, Path(id): Path<Stri
     out["attempt"] = json!(a.map(|a| a.summary()));
     out["objective"] = json!(qs.iter().filter(|q| !q.written()).count());
     out["written"] = json!(qs.iter().filter(|q| q.written()).count());
-    out["points"] = json!(units(qs.iter().map(|q| cents(q.points)).sum()));
+    out["points"] = json!(e.settings.max(&qs));
     out["now"] = json!(now());
     Ok(Json(out))
 }
@@ -105,8 +105,12 @@ pub async fn create(State(s): State<App>, u: User, form: Multipart) -> Reply {
     input.settings.clean()?;
     check(input.settings.closes > now(), "截止时间必须晚于当前时间")?;
     let (paper, paper_src) =
-        papers::source(&s, &u, files.remove("paper"), input.paper, "questions").await?;
-    let (key, key_src) = papers::source(&s, &u, files.remove("key"), input.key, "answers").await?;
+        papers::source(&s, &u, files.remove("paper"), input.paper, "questions")
+            .await
+            .map_err(|e| e.context("试卷 PDF"))?;
+    let (key, key_src) = papers::source(&s, &u, files.remove("key"), input.key, "answers")
+        .await
+        .map_err(|e| e.context("答案 PDF"))?;
     check(files.is_empty(), "存在多余文件")?;
     let id = id();
     let mut tx = write(&s).await?;
@@ -149,6 +153,9 @@ pub async fn save(
                 && v.questions.is_none()
                 && v.settings.opens == e.settings.opens
                 && v.settings.minutes == e.settings.minutes
+                && v.settings.scoring == e.settings.scoring
+                && v.settings.rules == e.settings.rules
+                && v.settings.maximum == e.settings.maximum
                 && v.settings.closes == e.settings.closes
                 && v.settings.pause == e.settings.pause
                 && v.settings.private == e.settings.private
@@ -194,15 +201,43 @@ pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
-pub async fn retry(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
+#[derive(Deserialize)]
+struct Fix {
+    settings: Settings,
+    version: i64,
+}
+pub async fn retry(
+    State(s): State<App>,
+    u: User,
+    Path(id): Path<String>,
+    form: Multipart,
+) -> Reply {
+    u.require_teacher()?;
+    let (mut v, files) = papers::parse::<Fix>(form).await?;
+    v.settings.clean()?;
+    check(v.settings.closes > now(), "请更新考试截止时间")?;
+    check(!files.contains_key("sheet"), "只能更换试卷和参考答案")?;
+    for (name, bytes) in &files {
+        papers::validate(&s, bytes).await.map_err(|e| {
+            e.context(if name == "paper" {
+                "试卷 PDF"
+            } else {
+                "答案 PDF"
+            })
+        })?;
+    }
     let mut tx = write(&s).await?;
     let e = exam(&mut tx, &id).await?;
     e.manage(&u)?;
-    check(e.state == "failed", "只能重试失败的任务")?;
-    sqlx::query("UPDATE exams SET state='analyzing',error=NULL,version=version+1 WHERE id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    check(
+        matches!(e.state.as_str(), "failed" | "draft") && e.version == v.version,
+        "请刷新并使用未发布的最新草稿",
+    )?;
+    for (name, bytes) in &files {
+        put_pdf(&mut tx, &id, name, bytes).await?
+    }
+    sqlx::query("UPDATE exams SET state='analyzing',settings=?,paper_source=?,key_source=?,error=NULL,version=version+1 WHERE id=?")
+ .bind(Data(v.settings)).bind(if files.contains_key("paper"){"上传的 PDF"}else{&e.paper_source}).bind(if files.contains_key("key"){"上传的 PDF"}else{&e.key_source}).bind(&id).execute(&mut *tx).await?;
     enqueue(&mut tx, &id, &id).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))

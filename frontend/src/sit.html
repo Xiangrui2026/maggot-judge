@@ -1,0 +1,57 @@
+@if(error){<div class="panel empty"><p>{{error}}</p><button nz-button (click)="load()">重试</button>@if(!api.user){<a nz-button [href]="api.login()">登录</a>}</div>}
+@else if(loading){<nz-spin nzSimple class="spinner"/>}
+@else if(a;as t){
+@if(t.state==='paused'){
+<section class="panel center pause-screen stack"><mj-i n="pause" [size]="46"/><h1>考试已暂停</h1><p>{{t.exam.settings.title}}</p><b class="digits">{{clock(remaining)}}</b>
+<span class="muted">剩余答题时间 · 最晚 {{stamp(t.exam.settings.closes,true)}} 收卷</span>
+@if(problem){<nz-alert nzType="error" [nzMessage]="problem"/>}
+<div class="row centered"><a nz-button routerLink="/history">返回我的考试</a><button nz-button nzType="primary" [nzLoading]="busy" (click)="run('resume')">继续考试</button></div></section>
+}@else if(t.state==='running'){
+<div class="sitbar row between"><strong>{{t.exam.settings.title}}</strong><div class="row">
+<span class="row saved" [class.warn]="dirty||problem"><mj-i [n]="dirty||problem?'refresh':'cloud'"/>{{dirty?(saving?'保存中':'待保存'):problem?'请检查':'已保存'}}</span>
+<span class="row digits" [class.warn]="remaining<300"><mj-i n="time"/>{{clock(remaining)}}</span>
+@if(t.exam.settings.pause){<button nz-button [disabled]="locked" (click)="run('pause')"><mj-i n="pause"/>暂停</button>}
+<button nz-button nzType="primary" [disabled]="locked" (click)="submit()">交卷</button></div></div>
+@if(problem){<div class="sticky-alert"><nz-alert nzType="error" nzShowIcon [nzMessage]="problem" [nzAction]="again"/><ng-template #again><button nz-button (click)="stale?load():flush()">{{stale?'加载最新答卷':'重试保存'}}</button></ng-template></div>}
+<div class="split sit">
+<div class="stack">
+<section class="panel row between wrap compact"><div class="row"><span class="block-icon red"><mj-i n="pdf" [size]="22"/></span><div><b>试题原卷</b><p class="muted small">{{qs.length}} 道题 · 截止 {{stamp(t.deadline)}}</p></div></div>
+<div class="row"><button nz-button (click)="preview()"><mj-i n="eye"/>预览</button><a [href]="pdf" nz-button download><mj-i n="download"/>下载 PDF</a></div></section>
+@for(q of qs;track $index;let i=$index){
+<section class="panel question" [id]="'q'+(i+1)">
+<div class="row between wrap"><div class="row"><span class="number">{{i+1}}</span><b>{{kinds[q.kind]}}</b><span class="muted">{{q.points}} 分</span></div>
+@if(q.page){<button class="textbtn" (click)="preview(q.page)">原卷第 {{q.page}} 页 <mj-i n="eye" [size]="15"/></button>}</div>
+<div class="stem" [mjMath]="q.text"></div>
+@if(q.kind==='written'){<p class="muted small">请在答题纸上标明题号作答，完成后在页面底部统一上传。</p>}
+@else{
+@if(q.kind==='multi'){<p class="muted small">可选择多项。{{q.partial?'漏选且无错选得 '+q.partial+' 分。':'须全部选对。'}}</p>}
+<div class="options">
+@for(opt of q.options;track $index;let j=$index){<button class="choice row" [class.multi]="q.kind==='multi'" [attr.aria-pressed]="!!t.answers[i+1]?.includes(letter(j))" [disabled]="locked" (click)="choose(i+1,letter(j))"><b>{{letter(j)}}</b><span [mjMath]="opt"></span></button>}</div>}
+</section>}
+@if(written){<section class="panel stack" id="q0"><h2>主观题答题纸</h2><p class="muted">只用当前登录账号识别考生，文件名不限。请标明题号，确保字迹清楚、页面朝向正确，上传未加密的 PDF。重新上传成功后替换旧文件。</p>
+<nz-upload nzType="drag" [nzShowUploadList]="false" [nzBeforeUpload]="before" nzAccept=".pdf,application/pdf" [nzDisabled]="locked">
+<div class="upload"><mj-i [n]="t.hasSheet?'ok':'upload'" [size]="32"/><h4>{{busy?'处理中…':t.hasSheet?'已上传，点击可替换':'点击选择或拖入答题纸'}}</h4><p>按题号合并，建议「用户名-答题纸.pdf」 · 最多 50 页 / 20 MB</p></div></nz-upload>
+@if(t.hasSheet){<a [href]="'/api/exams/'+t.exam.id+'/files/'+t.id" download><mj-i n="download"/> 下载已上传的答题纸核对</a>}
+</section>}
+<button class="bottom-submit" nz-button nzSize="large" nzType="primary" [disabled]="locked" (click)="submit()">提交答卷</button>
+</div>
+@if(card){<div class="card-mask" (click)="card=false"></div>}
+<aside class="panel answer-card stack" [class.show]="card">
+<div class="row between"><h2>客观题答题卡</h2><span class="muted">{{answered}} / {{numbers.length}}</span><button class="icon mobile" aria-label="关闭答题卡" (click)="card=false"><mj-i n="close"/></button></div>
+@if(numbers.length){
+<nz-progress [nzPercent]="answered/numbers.length*100" [nzShowInfo]="false" [nzStrokeWidth]="6"/>
+<div class="answer-list">@for(n of numbers;track n){<div class="line" [class.checked]="t.answers[n]?.length"><button class="jump" [attr.aria-label]="'定位第'+n+'题'" (click)="jump(n)">{{n}}</button>
+<div class="row wrap gap4">@for(opt of qs[n-1].options;track $index;let j=$index){<button [disabled]="locked" [class.multi]="qs[n-1].kind==='multi'" [attr.aria-label]="'第'+n+'题 '+letter(j)" [attr.aria-pressed]="!!t.answers[n]?.includes(letter(j))" (click)="choose(n,letter(j))">{{qs[n-1].kind==='bool'?opt:letter(j)}}</button>}</div></div>}</div>
+}@else{<span class="muted">本场无客观题</span>}
+@if(written){<button class="sheet-status row between" (click)="jump(0)"><span>主观题答题纸</span><b>{{t.hasSheet?'已上传':'待上传'}} <mj-i n="right" [size]="13"/></b></button>}
+<button nz-button nzType="primary" nzBlock [disabled]="locked" (click)="submit()">提交答卷</button>
+</aside></div>
+<button class="mobile card-toggle" nz-button (click)="card=true"><mj-i n="list"/>答题卡 {{answered}} / {{numbers.length}}</button>
+<nz-modal [(nzVisible)]="paper" [nzFooter]="null" [nzWidth]="940" nzTitle="试题预览" (nzOnCancel)="paper=false">
+<ng-container *nzModalContent><mj-pdf [src]="pdf" [page]="page"/></ng-container></nz-modal>
+<nz-modal [(nzVisible)]="confirm" nzTitle="确认提交答卷？" nzOkText="确认交卷" nzCancelText="继续检查" (nzOnOk)="run('submit')" (nzOnCancel)="confirm=false">
+<ng-container *nzModalContent>
+@if(answered<numbers.length){<nz-alert nzType="warning" nzShowIcon [nzMessage]="'还有 '+(numbers.length-answered)+' 道客观题未作答。'"/>}
+<p>客观题已完成 {{answered}} / {{numbers.length}}。{{written?'主观题答题纸已上传。':''}}交卷后不能修改。</p>
+</ng-container></nz-modal>
+}}

@@ -15,6 +15,16 @@ pub struct Settings {
     pub invites: Vec<String>,
     pub pause: bool,
     pub leaderboard: bool,
+    #[serde(default)]
+    pub reports_early: bool,
+    #[serde(default)]
+    pub rules: String,
+    #[serde(default)]
+    pub scoring: String,
+    #[serde(default)]
+    pub precheck: bool,
+    #[serde(default)]
+    pub maximum: Option<f64>,
 }
 pub fn normalized(s: &str) -> String {
     s.trim().to_lowercase()
@@ -22,6 +32,20 @@ pub fn normalized(s: &str) -> String {
 impl Settings {
     pub fn clean(&mut self) -> Result<()> {
         self.title = self.title.trim().into();
+        self.rules = self.rules.trim().into();
+        self.scoring = self.scoring.trim().into();
+        check(
+            self.scoring.chars().count() <= 12000,
+            "逐题评分说明最多 12000 字",
+        )?;
+        if !self.scaled() {
+            self.maximum = None
+        }
+        check(
+            self.rules.chars().count() <= 12000
+                && (!self.scaled() || self.maximum.is_some_and(|v| valid_points(v) && v > 0.0)),
+            "折算规则限 12000 字，并请填写折算后满分（0.01–10000）",
+        )?;
         self.description = self.description.trim().into();
         check(
             !self.title.is_empty()
@@ -69,9 +93,18 @@ impl Settings {
                 }
             })
     }
+    pub fn scaled(&self) -> bool {
+        !self.rules.trim().is_empty()
+    }
+    pub fn max(&self, qs: &[Question]) -> f64 {
+        self.maximum
+            .unwrap_or_else(|| units(qs.iter().map(|q| cents(q.points)).sum()))
+    }
     pub fn public(&self) -> serde_json::Value {
         let mut value = serde_json::to_value(self).unwrap();
         value.as_object_mut().unwrap().remove("invites");
+        value.as_object_mut().unwrap().remove("rules");
+        value.as_object_mut().unwrap().remove("scoring");
         value
     }
 }
@@ -99,6 +132,8 @@ pub struct Question {
     pub rubric: String,
     #[serde(default)]
     pub page: Option<u32>,
+    #[serde(default)]
+    pub uncertain: bool,
 }
 pub type Answers = BTreeMap<u32, Vec<String>>;
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -177,7 +212,7 @@ impl Question {
             )
         }
     }
-    fn award(&self, a: &[String]) -> i64 {
+    pub fn award(&self, a: &[String]) -> i64 {
         if a.is_empty() || a.iter().any(|k| !self.correct.contains(k)) {
             0
         } else if a.len() == self.correct.len() {
@@ -232,4 +267,92 @@ pub fn subjective(q: &[Question], marks: &Marks) -> Result<i64> {
 }
 pub fn resumed_deadline(old: i64, paused: i64, now: i64, closes: i64) -> i64 {
     (old + (now - paused).max(0)).min(closes)
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Component {
+    pub label: String,
+    pub points: f64,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Calculation {
+    pub score: f64,
+    pub parts: Vec<Component>,
+    pub explanation: String,
+}
+impl Calculation {
+    pub fn validate(&self, cfg: &Settings) -> Result<()> {
+        check(
+            cfg.scaled()
+                && valid_points(self.score)
+                && self.score <= cfg.maximum.unwrap_or_default()
+                && !self.parts.is_empty()
+                && self.parts.len() <= 250
+                && !self.explanation.trim().is_empty()
+                && self.explanation.len() <= 12000,
+            "折算总分超出范围或说明不完整",
+        )?;
+        check(
+            self.parts.iter().all(|p| {
+                !p.label.trim().is_empty() && p.label.len() <= 600 && valid_points(p.points.abs())
+            }) && self.parts.iter().map(|p| cents(p.points)).sum::<i64>() == cents(self.score),
+            "折算明细与总分不一致，请检查规则并重试",
+        )
+    }
+}
+// Construct the same deterministic breakdown for review, model input and the student.
+pub fn breakdown(
+    qs: &[Question],
+    answers: &Answers,
+    marks: &Marks,
+) -> Result<(i64, i64, serde_json::Value)> {
+    objective(qs, answers)?;
+    let mut obj = 0;
+    let mut written = 0;
+    let mut rows = vec![];
+    check(
+        marks.keys().all(|n| *n > 0 && *n as usize <= qs.len()),
+        "评语题号无效",
+    )?;
+    for (i, q) in qs.iter().enumerate() {
+        let n = i as u32 + 1;
+        let chosen = answers.get(&n).map(Vec::as_slice).unwrap_or_default();
+        let mark = marks.get(&n);
+        let base = q.award(chosen);
+        let pts = match mark {
+            Some(m) => {
+                check(
+                    valid_points(m.points) && m.points <= q.points && m.comment.len() <= 6000,
+                    "请检查分值和评语长度",
+                )?;
+                if !q.written() && cents(m.points) != base {
+                    check(!m.comment.trim().is_empty(), "调整客观题得分需填写说明")?
+                }
+                cents(m.points)
+            }
+            None if q.written() => return Err(Error::bad(format!("第 {n} 题尚未评分"))),
+            None => base,
+        };
+        if q.written() {
+            written += pts
+        } else {
+            obj += pts
+        }
+        let comment = mark
+            .map(|m| m.comment.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if q.written() {
+                    "未作答或未提供评语。"
+                } else {
+                    &q.rubric
+                }
+            });
+        let mut row = serde_json::json!({"number":n,"question":q.public(),"answer":chosen,"points":units(pts),"comment":comment});
+        if !q.written() {
+            row["correct"] = serde_json::json!(q.correct);
+            row["machine"] = serde_json::json!(units(base));
+        }
+        rows.push(row)
+    }
+    Ok((obj, written, serde_json::Value::Array(rows)))
 }

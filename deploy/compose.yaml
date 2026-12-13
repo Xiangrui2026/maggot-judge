@@ -1,0 +1,79 @@
+name: maggot-judge
+services:
+  api:
+    image: maggot-judge-runtime:1
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=110m,mode=1777"]
+    mem_limit: 320m
+    memswap_limit: 448m
+    cpus: 0.8
+    pids_limit: 48
+    environment:
+      TOKIO_WORKER_THREADS: 2
+    env_file: [service.env]
+    volumes:
+      - ./releases/${REVISION:?}/judge:/app/judge:ro
+      - ./data:/data
+      - render:/shiku:ro
+    healthcheck:
+      test: ["CMD","curl","-fsS","--max-time","6","http://127.0.0.1:8090/api/health"]
+      interval: 20s
+      timeout: 8s
+      start_period: 12s
+      start_interval: 2s
+      retries: 3
+    networks:
+      private:
+        aliases: [judge-api]
+      iam:
+      shiku:
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.4
+    pids_limit: 32
+    environment:
+      GOMEMLIMIT: 42MiB
+      GOMAXPROCS: 2
+    tmpfs: ["/config:rw,nosuid,noexec,size=5m,uid=10001,gid=10001","/data:rw,nosuid,noexec,size=5m,uid=10001,gid=10001"]
+    volumes:
+      - ./releases/${REVISION:?}/web:/srv:ro
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      private:
+      ingress:
+        aliases: [judge-web]
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD","wget","-qO-","http://127.0.0.1:8080/api/health"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 10s
+      retries: 3
+      timeout: 8s
+volumes:
+  render:
+    external: true
+    name: shit-pool_render
+networks:
+  private:
+  iam:
+    external: true
+    name: maggot-iam_database
+  shiku:
+    external: true
+    name: shit-pool_database
+  ingress:
+    external: true
+    name: maggot-iam-ingress

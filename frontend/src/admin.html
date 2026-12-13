@@ -1,0 +1,25 @@
+@if(!api.user?.admin){<nz-result nzStatus="403" nzTitle="仅限 IAM 最高管理员" nzSubTitle="教师权限不包含模型或密钥管理。"/>}
+@else if(!api.user?.strong){<nz-result nzStatus="info" nzTitle="需要验证身份" nzSubTitle="请完成 IAM 双因素验证后再管理密钥。"><div nz-result-extra><a nz-button nzType="primary" [href]="api.login('/admin',true)">前往验证</a></div></nz-result>}
+@else if(config;as c){
+<div class="page-head row between wrap"><div><h1>模型与密钥</h1><p>仅最高管理员可配置。密钥加密保存，不会返回浏览器。</p></div>
+<button nz-button nzType="primary" (click)="edit()"><mj-i n="plus"/>添加模型</button></div>
+@if(c.demo){<nz-alert nzShowIcon nzType="warning" nzMessage="本地模拟环境不使用真实模型，请勿录入真实密钥。"/>}
+<section class="panel stack"><h2>可用模型</h2>
+<nz-table #models [nzData]="c.items" [nzHideOnSinglePage]="true" [nzScroll]="{x:'750px'}">
+<thead><tr><th>服务商</th><th>模型名称</th><th>密钥</th><th>最近更新</th><th>操作</th></tr></thead>
+<tbody>@for(m of models.data;track m.id){<tr><td>{{providers[m.provider]}}</td><td>{{m.model}}</td><td><span class="badge" data-status="已发布">已配置</span></td><td>{{stamp(m.updated,true)}}</td>
+<td><div class="row"><button class="textbtn" [disabled]="!!testing" (click)="probe(m)">{{testing===m.id?'测试中…':'测试连接'}}</button>
+<button class="textbtn" (click)="edit(m)">替换密钥</button><button class="textbtn danger" nz-popconfirm nzPopconfirmTitle="删除此密钥？关联任务会停止使用该模型。" (nzOnConfirm)="remove(m)">删除</button></div></td></tr>}</tbody>
+</nz-table></section>
+<section class="panel stack"><h2>任务分配</h2><p class="muted">请选择支持图片输入和结构化输出的模型。更改将用于后续任务，正在处理的请求不受影响。</p>
+<div class="assign">@for(t of tasks;track t.id){<label>{{t.label}}<nz-select nzPlaceHolder="选择模型" [(ngModel)]="c.tasks[t.id]">@for(m of c.items;track m.id){<nz-option [nzLabel]="providers[m.provider]+' / '+m.model" [nzValue]="m.id"/>}</nz-select></label>}</div>
+<div class="row end"><button nz-button nzType="primary" [disabled]="!all" [nzLoading]="active==='assign'" (click)="assign()">保存分配</button></div></section>
+<nz-modal [(nzVisible)]="modal" [nzTitle]="editing?'替换密钥':'添加模型'" (nzOnCancel)="close()" nzOkText="加密保存" [nzOkLoading]="busy" [nzOkDisabled]="!key.trim()||!model.trim()" (nzOnOk)="save()" [nzMaskClosable]="false">
+<ng-container *nzModalContent><div class="stack">
+<label>服务商<nz-select [(ngModel)]="provider" [nzDisabled]="editing" (ngModelChange)="model=provider==='deepseek'?'deepseek-flash':''"><nz-option nzLabel="DeepSeek" nzValue="deepseek"/><nz-option nzLabel="OpenAI" nzValue="openai"/><nz-option nzLabel="Anthropic" nzValue="anthropic"/></nz-select></label>
+<label>模型名称<input nz-input [disabled]="editing" [(ngModel)]="model" placeholder="服务商提供的模型标识" autocomplete="off"/></label>
+<label>API Key<input nz-input type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" [(ngModel)]="key" placeholder="输入新密钥"/></label>
+@if(error){<nz-alert nzType="error" [nzMessage]="error"/>}
+<p class="muted small">只发送到所选服务商的固定官方接口。连接测试会发起一次简短的模型调用。</p>
+</div></ng-container></nz-modal>
+}

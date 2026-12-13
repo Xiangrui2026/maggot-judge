@@ -1,0 +1,113 @@
+<a class="back" routerLink="/manage"><mj-i n="back"/>考试管理</a>
+@if(loading){<nz-spin nzSimple class="spinner"/>}
+@else if(error){<section class="panel empty"><h3>{{error}}</h3>@if(!api.user){<a nz-button [href]="api.login()">登录</a>}@else if(id){<button nz-button (click)="load(true)">重试</button>}</section>}
+@else if(!id){
+<div class="page-head row between wrap"><div><h1>创建考试</h1><p>设置考试时间与范围，试卷和答案可以分别指定来源。</p></div></div>
+<section class="panel stepbar"><nz-steps [nzCurrent]="0" nzSize="small"><nz-step nzTitle="考试设置"/><nz-step nzTitle="解析与核对"/><nz-step nzTitle="发布考试"/></nz-steps></section>
+<div class="creator"><div class="stack">
+<ng-container *ngTemplateOutlet="setup"></ng-container>
+<section class="panel stack">
+<h2>试卷与答案</h2>
+<div class="sources">@for(slot of slots;track slot){
+<div class="stack"><h4>{{slot==='paper'?'试题卷':'参考答案'}}</h4>
+<nz-radio-group [(ngModel)]="source[slot]" nzButtonStyle="solid"><label nz-radio-button nzValue="upload">上传 PDF</label><label nz-radio-button nzValue="shiku">石库组卷</label></nz-radio-group>
+@if(source[slot]==='upload'){
+<nz-upload nzType="drag" [nzBeforeUpload]="choose(slot)" [nzShowUploadList]="false" nzAccept=".pdf,application/pdf">
+<div class="upload"><mj-i [n]="files[slot]?'pdf':'upload'" [size]="30"/><h4>{{files[slot]?.name||'点击或拖入 PDF'}}</h4><p>{{files[slot]?'点击可替换':'最多 50 页 · 20 MB'}}</p></div>
+</nz-upload>
+}@else{
+<nz-select nzShowSearch nzPlaceHolder="选择已排版的组卷" [(ngModel)]="jobs[slot]">@for(r of renders;track r.id){@if(slot==='paper'||r.has_answers){<nz-option [nzValue]="r.id" [nzLabel]="r.title+' · '+stamp(r.download_until_ms/1000)+' 到期'"/>}}</nz-select>
+<p class="muted small">{{shikuError||'显示当前账号一小时内排版成功且未过期的文件。'}}</p><div class="row"><a href="https://www.shitpool.click/compose" target="_blank" rel="noopener">前往石库排版 <mj-i n="external" [size]="13"/></a><button class="textbtn" (click)="shiku()">刷新</button></div>}
+</div>}</div>
+<nz-alert nzType="info" nzShowIcon nzMessage="试卷和答案将发送给配置的 AI 服务，试题与答案各一份，建议命名为「考试名-试题.pdf」「考试名-答案.pdf」。文件名不限，请勿将答案夹入试题卷。"/>
+</section></div>
+<aside class="panel stack fit sticky"><h2>考试概览</h2><h3>{{settings.title||'未命名考试'}}</h3><div class="stack small"><span class="row"><mj-i n="time"/>{{settings.minutes}} 分钟</span><span class="row"><mj-i n="people"/>{{settings.private?'内部考试':'公开考试'}}</span><span class="row"><mj-i n="pause"/>{{settings.pause?'允许暂停':'禁止暂停'}}</span><span class="row"><mj-i n="trophy"/>{{settings.leaderboard?'公布榜单':'仅本人可查分'}}</span></div>
+<button nz-button nzType="primary" nzSize="large" [nzLoading]="busy" (click)="create()">创建并解析 <mj-i n="next"/></button><p class="small muted">{{settings.precheck?'解析后等待你确认发布。':'后台校验通过后自动发布。'}}待处理期间仅自己可见。</p></aside></div>
+}
+@else if(exam;as e){
+<div class="row between page-head wrap"><div><div class="row"><span class="badge" [attr.data-status]="stage[e.state]">{{stage[e.state]}}</span><span class="muted">{{e.author}} · {{stamp(e.created,true)}} 创建</span></div><h1>{{e.settings.title}}</h1></div>
+<div class="row wrap">
+@if(live){<button nz-button (click)="sharing=true"><mj-i n="link"/>分享考试</button>@if(!locked){<button nz-button (click)="action='withdraw'">撤回发布</button>}}
+@else if(e.state!=='analyzing'){<button nz-button nzDanger (click)="action='remove'"><mj-i n="trash"/>删除草稿</button>}
+@if(live&&tab===2){<button nz-button nzType="primary" (click)="bulk=true"><mj-i n="upload"/>批量上传答卷</button>}
+</div></div>
+@if(e.state==='analyzing'){
+<section class="panel empty"><nz-spin nzSimple nzSize="large" class="spinner"/><h2>待处理 · 正在分析试卷和参考答案</h2><p>系统会提取题目、生成答题卡和评分规则。可先离开，稍后从考试管理查看。</p><a routerLink="/manage">返回考试管理</a></section>
+}@else{
+@if(e.error){<nz-alert [nzType]="e.state==='failed'?'error':'warning'" nzShowIcon [nzMessage]="e.error" nzDescription="可以修改评分说明、更换文件后重新解析，或手动核对并修改题目。"/>}
+@if(!live){<div class="row wrap hint"><button nz-button (click)="tab=1;fix=true"><mj-i n="refresh"/>修改材料并重新解析</button><span>可更新逐题评分说明和 PDF。</span></div>}
+<nz-tabs [(nzSelectedIndex)]="tab" [nzAnimated]="false" (nzSelectedIndexChange)="live&&$event===2&&load()">
+<nz-tab [nzTitle]="'试题与评分 · '+e.questions.length"/>
+<nz-tab nzTitle="考试设置"/>
+@if(live){<nz-tab [nzTitle]="'答卷管理 · '+e.attempts.length"/><nz-tab nzTitle="成绩排名"/>}
+</nz-tabs>
+@if(tab===0){
+<div class="panel compact row between wrap"><div class="stack small"><b>共 {{e.questions.length}} 道题 · {{total(e.questions)}} 分</b><span class="muted">{{locked?'已有考生参加，试题与评分规则已锁定。':'请核对题干、选项、答案和分值，确保试题中没有泄露解答。'}}</span></div>
+<div class="row wrap">@for(slot of slots;track slot){<button nz-button (click)="preview=slot"><mj-i n="pdf"/>{{slot==='paper'?'试题原卷':'参考答案'}}</button>}</div></div>
+<mj-editor [questions]="e.questions" [locked]="locked"/>
+}
+@if(tab===1){<ng-container *ngTemplateOutlet="setup"></ng-container>
+@if(!live){<section class="panel stack"><h2>重新解析材料</h2><p>留空会沿用原文件。重新解析将替换已识别的题目及手动编辑，请先确认评分和发布设置。</p>
+<div class="row wrap">@for(slot of slots;track slot){<nz-upload [nzBeforeUpload]="choose(slot)" [nzShowUploadList]="false" nzAccept=".pdf,application/pdf"><button nz-button><mj-i n="upload"/>{{files[slot]?.name||(slot==='paper'?'更换试题卷':'更换参考答案')}}</button></nz-upload>}</div>
+<button nz-button [nzLoading]="busy" (click)="retry()">按当前设置重新解析</button></section>}}
+@if(tab===0&&!locked||tab===1){
+<div class="editor-footer row wrap"><span class="muted">{{e.questions.length}} 道题 / {{total(e.questions)}} 分</span>
+@if(!live){<button nz-button [nzLoading]="busy" (click)="save(false)">保存草稿</button>}
+<button nz-button nzType="primary" [nzLoading]="busy" (click)="live?save(true):action='publish'">{{live?'保存修改':'发布考试'}}</button></div>}
+@if(tab===3){<section class="panel stack"><div class="row between wrap"><div><h2>完整排名</h2><p class="muted">仅教师可见 · 同分并列，尚未出分的答卷不参与排名。</p></div><button nz-button (click)="load()"><mj-i n="refresh"/>刷新</button></div>
+<nz-table #ranked [nzData]="ranking" [nzHideOnSinglePage]="true" [nzScroll]="{x:'560px'}" nzSize="middle"><thead><tr><th>名次</th><th>IAM 用户名</th><th>总分</th><th>交卷时间</th><th>答卷</th></tr></thead>
+<tbody>@for(a of ranked.data;track a.id){<tr><td>{{a.rank}}</td><td>{{a.name}}</td><td><b>{{a.score}}</b></td><td>{{stamp(a.submitted,true)}}</td><td><a [routerLink]="['/review',a.id]">查看答卷</a></td></tr>}</tbody></nz-table></section>}
+@if(tab===2){
+<section class="panel stack">
+<div class="stats"><div><span>已参加</span><b>{{e.attempts.length}}</b></div><div><span>待复核或异常</span><b>{{pending}}</b></div><div><span>满分</span><b>{{total(e.questions)}}</b></div><div><span>考试时长</span><b>{{settings.minutes}} 分钟</b></div></div>
+<div class="row between wrap"><div class="search"><mj-i n="search"/><input nz-input type="search" placeholder="搜索考生" [(ngModel)]="query"/></div><div class="row"><nz-switch [(ngModel)]="pendingOnly"/>只看待处理 <button nz-button aria-label="刷新" (click)="load()"><mj-i n="refresh"/></button></div></div>
+<nz-table #attemptTable [nzData]="attempts" [nzHideOnSinglePage]="true" [nzScroll]="{x:'710px'}" nzSize="middle">
+<thead><tr><th>考生</th><th>方式</th><th>交卷时间</th><th>状态</th><th>客观题</th><th>总分</th><th>操作</th></tr></thead>
+<tbody>@for(a of attemptTable.data;track a.id){<tr><td>{{a.name}}</td><td>{{a.imported?'扫描卷':'在线'}}</td><td>{{a.submitted?stamp(a.submitted):'—'}}</td><td><span class="badge" [attr.data-status]="statuses[a.state]">{{statuses[a.state]}}</span></td><td>{{a.objective??'—'}}</td><td>{{a.score??'—'}}</td><td>
+@if(a.state==='review'||a.state==='failed'||a.state==='graded'){<a [routerLink]="['/review',a.id]">{{a.state==='graded'?'查看':'复核'}}</a>}@else{—}
+@if(a.state==='failed'){ <button class="textbtn" [disabled]="busy" (click)="retry(a)">重试</button>}</td></tr>}</tbody></nz-table>
+</section>}
+}
+<nz-modal [nzVisible]="!!preview" [nzTitle]="preview==='paper'?e.paper:e.key" [nzFooter]="null" [nzWidth]="940" (nzOnCancel)="preview=null">
+<ng-container *nzModalContent>@if(preview){<mj-pdf [src]="'/api'+url+'/files/'+preview" [title]="preview==='paper'?'试题原卷':'参考答案'"/>}</ng-container></nz-modal>
+<nz-modal [(nzVisible)]="bulk" nzTitle="批量登记线下答卷" [nzWidth]="750" [nzFooter]="null" [nzMaskClosable]="false" [nzClosable]="!uploading" (nzOnCancel)="!uploading&&(bulk=false)">
+<ng-container *nzModalContent><div class="stack"><p>每人一份 PDF，依题号排序并合并扫描页。文件名用 IAM 用户名或已验证邮箱，例如 zhangsan.pdf 或 student&#64;example.org.pdf。不要加班级、学号或“答题纸”等后缀。上传前可以在表格更正账号。重名文件请改名后再添加，重复账号及已有答卷不会覆盖。</p>
+<nz-upload nzType="drag" [nzMultiple]="true" [nzDisabled]="uploading" [nzShowUploadList]="false" [nzBeforeUpload]="batchAdd" nzAccept=".pdf,application/pdf">
+<div class="upload"><mj-i n="upload" [size]="28"/><h4>点击多选或拖入多个 PDF</h4><p>每份最多 50 页 / 20 MB</p></div></nz-upload>
+@for(row of batch;track row){<div class="batch-row"><span>{{row.file.name}}</span><input nz-input placeholder="用户名或已验证邮箱" [(ngModel)]="row.handle" [disabled]="row.ok||uploading"/><span [class.warn]="!row.ok">{{row.state}}</span><button class="icon" [disabled]="uploading" (click)="batch.splice($index,1)" aria-label="移除文件"><mj-i n="close"/></button></div>}
+<div class="row end"><button nz-button (click)="bulk=false" [disabled]="uploading">关闭</button><button nz-button nzType="primary" [disabled]="!ready" [nzLoading]="uploading" (click)="action='import'">上传并阅卷（{{ready}}）</button></div></div></ng-container></nz-modal>
+}
+<ng-template #setup>
+<section class="panel stack">
+<h2>基本信息</h2>
+<div nz-form nzLayout="vertical">
+<nz-form-item><nz-form-label nzRequired nzFor="title">考试名称</nz-form-label><nz-form-control><input nz-input id="title" maxlength="100" placeholder="如：高一化学期中考试" [(ngModel)]="settings.title"/></nz-form-control></nz-form-item>
+<nz-form-item><nz-form-label nzFor="desc">考试说明</nz-form-label><nz-form-control><textarea id="desc" nz-input rows="3" maxlength="2000" placeholder="考试范围、作答要求、注意事项等" [(ngModel)]="settings.description"></textarea></nz-form-control></nz-form-item>
+<div class="date-row">
+<nz-form-item><nz-form-label nzRequired>开放时间</nz-form-label><nz-form-control><nz-date-picker nzFormat="yyyy-MM-dd HH:mm" [nzShowTime]="{nzFormat:'HH:mm'}" [nzAllowClear]="false" [(ngModel)]="opens" [nzDisabled]="locked"/></nz-form-control></nz-form-item>
+<nz-form-item><nz-form-label nzRequired>截止时间</nz-form-label><nz-form-control><nz-date-picker nzFormat="yyyy-MM-dd HH:mm" [nzShowTime]="{nzFormat:'HH:mm'}" [nzAllowClear]="false" [(ngModel)]="closes" [nzDisabled]="locked"/></nz-form-control></nz-form-item>
+<nz-form-item><nz-form-label nzRequired>时长（分钟）</nz-form-label><nz-form-control><nz-input-number [nzMin]="1" [nzMax]="1440" [nzPrecision]="0" [(ngModel)]="settings.minutes" [nzDisabled]="locked"/></nz-form-control></nz-form-item>
+</div><p class="muted small">按本机时区显示，考试截止时统一收卷。</p>
+</div></section>
+<section class="panel stack"><h2>评分与折算</h2>
+<label>逐题评分说明（Markdown）<textarea nz-input class="markdown" [(ngModel)]="settings.scoring" [readonly]="live" rows="5" maxlength="12000" placeholder="## 逐题分值&#10;- 第 1–10 题：每题 3 分，多选漏选且无错选得 1 分。&#10;- 第 11 题：20 分，列式 8 分、过程 10 分、单位 2 分。"></textarea></label>
+<p class="muted small">原卷没标分时请填写。内容优先于 PDF，解析时按题号应用。已解析后修改此处需重新解析；只改个别题可在试题页直接调整。</p>
+<label>总分折算规则（Markdown，可选）<textarea nz-input class="markdown" [(ngModel)]="settings.rules" [readonly]="locked" rows="4" maxlength="12000" placeholder="## 化学竞赛折分&#10;- 第 1–10 题合计乘 2，第 11 题乘 2。&#10;- 两部分相加，保留两位小数。"></textarea></label>
+@if(settings.rules.trim()){<label class="row">折算后满分 <nz-input-number [nzMin]="0.01" [nzMax]="10000" [nzPrecision]="2" [(ngModel)]="settings.maximum" [nzDisabled]="locked"/></label>}
+<p class="muted small">留空时按各题原始得分求和。填写后由所选模型按本份答卷核算，需教师复核。请写清题号、权重、上限和舍入方式。</p>
+@if(!live){<div class="rule-line row between"><div><h4>发布前人工核对</h4><p>默认在后台解析通过后自动发布。打开后将保留为草稿。</p></div><nz-switch [(ngModel)]="settings.precheck"/></div>}
+</section>
+<section class="panel stack"><h2>考试规则</h2>
+<div class="rule-line row between wrap"><div><h4>参加范围</h4><p>公开考试允许所有登录用户参加。</p></div><nz-radio-group [(ngModel)]="settings.private" [nzDisabled]="locked"><label nz-radio-button [nzValue]="false">公开</label><label nz-radio-button [nzValue]="true">内部</label></nz-radio-group></div>
+@if(settings.private){<label>考生名单<textarea nz-input rows="5" [(ngModel)]="names" placeholder="每行一个 IAM 用户名或已验证邮箱，也可以用逗号分隔"></textarea></label><p class="muted small">{{locked?'已有答卷，只能追加名单。':'最多 5000 人，支持直接粘贴名单。'}}</p>}
+<div class="rule-line row between"><div><h4>允许暂停</h4><p>暂停期间不计入个人用时，统一截止时间不变。</p></div><nz-switch [(ngModel)]="settings.pause" [nzDisabled]="locked"/></div>
+<div class="rule-line row between"><div><h4>公布榜单</h4><p>向已出分考生展示匿名排名。关闭后，学生仅能查询自己的成绩及名次。</p></div><nz-switch [(ngModel)]="settings.leaderboard"/></div>
+<div class="rule-line row between"><div><h4>出分时立即开放逐题报告</h4><p>默认截止后公开分析。提前开放会让已出分学生看到正确答案。</p></div><nz-switch [(ngModel)]="settings.reports_early"/></div></section></ng-template>
+<nz-modal [(nzVisible)]="sharing" nzTitle="分享考试" (nzOnCancel)="sharing=false" [nzFooter]="null"><ng-container *nzModalContent>
+<div class="stack center"><h3>{{exam?.settings?.title}}</h3><div class="row centered"><nz-qrcode [nzValue]="shareUrl" [nzSize]="210"/></div>
+<p>{{settings.private?'仅限受邀账号参加，转发链接不会增加权限。':'使用 Maggot IAM 登录后即可参加。'}}</p>
+<input nz-input readonly [value]="shareUrl" aria-label="考试链接" #link (click)="link.select()"/>
+<div class="row centered wrap"><button nz-button (click)="share(true)">复制邀请文字</button><button nz-button nzType="primary" (click)="share()"><mj-i n="copy"/>复制考试链接</button></div></div>
+</ng-container></nz-modal>
+<nz-modal [nzVisible]="!!action" [nzTitle]="action==='remove'?'删除草稿？':action==='publish'?'确认发布考试？':action==='withdraw'?'撤回发布？':'确认答卷归属？'" [nzOkDanger]="action==='remove'" nzOkText="确认" nzCancelText="取消" (nzOnOk)="confirm()" (nzOnCancel)="action=''">
+<ng-container *nzModalContent>{{action==='remove'?'试卷、答案和题目将一并删除，此操作无法撤销。':action==='publish'?'请确认题目与评分规则正确。第一位考生参加后，试题、时间和计时规则将锁定。':action==='withdraw'?'学生将暂时看不到该考试。':'即将登记 '+ready+' 份答卷并发送至 AI 服务识别，复核后才会出分。'}}</ng-container></nz-modal>

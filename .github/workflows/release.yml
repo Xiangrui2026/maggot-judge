@@ -1,0 +1,103 @@
+name: Judge CI and CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable-ci
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 4s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y poppler-utils
+          rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
+          for f in deploy/*.sh; do bash -n "$f"; done
+          touch deploy/service.env
+          REVISION=test docker compose -f deploy/compose.yaml config --quiet
+          psql postgresql://postgres:disposable-ci@localhost/postgres -v ON_ERROR_STOP=1 -f deploy/test.sql
+      - working-directory: backend
+        run: |
+          cargo +1.98.0 fmt --check
+          cargo +1.98.0 clippy --locked --all-targets -- -D warnings
+          cargo +1.98.0 test --locked
+          cargo +1.98.0 build --locked
+      - working-directory: frontend
+        run: |
+          npm ci --no-audit
+          npm run build
+          npx playwright install --with-deps chromium
+          npm run e2e
+          tar -czf ../web.tar.gz -C dist/judge/browser .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: web.tar.gz
+          retention-days: 1
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - working-directory: backend
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.98.0 --profile minimal --target x86_64-unknown-linux-musl
+          cargo +1.98.0 build --locked --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/maggot-judge ../judge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: judge
+          path: judge
+          retention-days: 1
+  promote:
+    needs: [linux, checks]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: judge-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Promote tested artifacts without server credentials
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
+          git read-tree --empty
+          echo "$GITHUB_SHA" > revision
+          sha256sum judge web.tar.gz > checksums
+          for f in judge web.tar.gz revision checksums; do
+            git update-index --add --cacheinfo 100644,"$(git hash-object -w "$f")","$f"
+          done
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/production; then
+            git fetch --depth=1 origin production
+            parent=(-p FETCH_HEAD)
+          fi
+          release=$(git commit-tree "$(git write-tree)" "${parent[@]}" -m "Deploy $GITHUB_SHA")
+          git push origin "$release:refs/heads/production"

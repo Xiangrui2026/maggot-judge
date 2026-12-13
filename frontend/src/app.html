@@ -1,0 +1,30 @@
+<header class="top"><div class="shell top-inner">
+<a routerLink="/" class="brand"><img src="/mark.svg" width="34" height="34" alt=""/>Maggot Judge</a>
+@if(!sitting){
+<nav aria-label="主导航">
+<a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{exact:true}"><mj-i n="home"/>考试大厅</a>
+<a routerLink="/history" routerLinkActive="active"><mj-i n="exam"/>我的考试</a>
+@if(user?.teacher){
+<a routerLink="/manage" routerLinkActive="active"><mj-i n="edit"/>考试管理</a>
+<a routerLink="/bank" routerLinkActive="active"><mj-i n="book"/>主观题库</a>}
+@if(user?.admin){<a routerLink="/admin" routerLinkActive="active"><mj-i n="key"/>模型管理</a>}
+</nav>}
+<div class="row account">
+@if(api.dev){<button nz-button nzType="dashed" nz-dropdown nzTrigger="click" [nzDropdownMenu]="test">开发模式</button>
+<nz-dropdown-menu #test="nzDropdownMenu"><ul nz-menu>@for(name of ['teacher','student','other','admin'];track name){<li nz-menu-item><a [href]="'/api/login?as_user='+name">{{name}}</a></li>}</ul></nz-dropdown-menu>}
+@if(user){
+<button class="plain accountbtn row" nz-dropdown nzTrigger="click" [nzDropdownMenu]="menu"><nz-avatar [nzText]="user.name.slice(0,1).toUpperCase()"/><span>{{user.name}}</span><mj-i n="down" [size]="12"/></button>
+<nz-dropdown-menu #menu="nzDropdownMenu"><ul nz-menu>
+<li nz-menu-item><a href="https://iam.shitpool.click/" target="_blank" rel="noopener"><mj-i n="user"/> IAM 账号中心</a></li>
+@if(user.admin){<li nz-menu-item><a routerLink="/admin"><mj-i n="key"/> 模型与密钥</a></li>}
+<li nz-menu-divider></li><li nz-menu-item (click)="api.logout()"><mj-i n="logout"/> 退出考试系统</li>
+</ul></nz-dropdown-menu>
+}@else{<a nz-button nzType="primary" [href]="api.login()"><mj-i n="login"/> 登录</a>}
+</div></div></header>
+@if(failed){<div class="shell"><nz-alert nzType="error" nzShowIcon nzCloseable nzMessage="登录未完成，请重新登录。"/></div>}
+@if(api.error()){<div class="notice" role="alert"><nz-alert nzType="error" nzShowIcon nzCloseable [nzMessage]="api.error()" (nzOnClose)="api.error.set('')"/></div>}
+@if(api.toast()){<div class="notice toast row" role="status"><mj-i n="ok"/>{{api.toast()}}</div>}
+<main class="shell"><router-outlet/></main>
+@if(!sitting){<footer class="shell row between wrap"><span>© 2026 Maggot Judge</span><div class="row"><a href="https://www.shitpool.click" target="_blank" rel="noopener">石库</a><a href="https://iam.shitpool.click/" target="_blank" rel="noopener">Maggot IAM</a><a href="https://github.com/Xiangrui2026/maggot-judge" target="_blank" rel="noopener" class="row"><mj-i n="github"/>GitHub</a></div></footer>}
+<nz-modal [nzVisible]="api.expired()" nzTitle="登录已过期" [nzFooter]="null" [nzClosable]="false" [nzMaskClosable]="false">
+<ng-container *nzModalContent><p>请重新登录同一账号。服务器上已保存的答案会保留，考试仍按原时间截止。</p><a nz-button nzType="primary" [href]="api.login()">重新登录</a></ng-container></nz-modal>

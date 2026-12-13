@@ -31,6 +31,9 @@ type Reply = Result<Json<Value>>;
 #[derive(Debug)]
 struct Error(StatusCode, String);
 impl Error {
+    fn context(self, stage: &str) -> Self {
+        Self(self.0, format!("{stage} · {}", self.1))
+    }
     fn bad(m: impl Into<String>) -> Self {
         Self(StatusCode::UNPROCESSABLE_ENTITY, m.into())
     }
@@ -165,7 +168,7 @@ fn router(s: App) -> Router {
             "/api/exams/{id}",
             get(exams::detail).put(exams::save).delete(exams::remove),
         )
-        .route("/api/exams/{id}/retry", post(exams::retry))
+        .route("/api/exams/{id}/retry", upload(post(exams::retry)))
         .route("/api/exams/{id}/manage", get(exams::manage))
         .route("/api/exams/{id}/start", post(attempts::start))
         .route("/api/exams/{id}/results", get(attempts::results))
@@ -180,6 +183,7 @@ fn router(s: App) -> Router {
             "/api/attempts/{id}/review",
             get(attempts::inspect).post(attempts::review),
         )
+        .route("/api/attempts/{id}/calculate", post(attempts::calculate))
         .route("/api/attempts/{id}/retry", post(attempts::retry))
         .route("/api/shiku", get(papers::shiku))
         .route("/api/bank", get(exams::bank))
@@ -228,6 +232,16 @@ async fn main() -> anyhow::Result<()> {
 
     let db = db::open(&env::var("JUDGE_DB").unwrap_or_else(|_| "judge.sqlite".into())).await?;
     let vault = vault::Vault::open(&db, dev).await?;
+    if env::args().nth(1).as_deref() == Some("--import-config") {
+        anyhow::ensure!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM profiles")
+                .fetch_one(&db)
+                .await?
+                > 0,
+            "no AI profile imported"
+        );
+        return Ok(());
+    }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))

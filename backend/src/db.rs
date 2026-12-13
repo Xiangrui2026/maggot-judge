@@ -76,6 +76,7 @@ pub struct Attempt {
     pub objective: Option<i64>,
     pub proposed: Option<Data<Marks>>,
     pub reviewed: Option<Data<Marks>>,
+    pub calculation: Option<Data<domain::Calculation>>,
     pub score: Option<i64>,
     pub error: Option<String>,
     pub version: i64,

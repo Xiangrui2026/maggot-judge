@@ -10,7 +10,7 @@ struct Suite {
     _tmp: tempfile::TempDir,
 }
 fn settings(private: bool) -> Value {
-    json!({"title":"化学测验","description":"测试","opens":now()-60,"closes":now()+3600,"minutes":30,"private":private,"pause":true,"leaderboard":false,"invites":[" STUDENT@example.org "]})
+    json!({"precheck":true,"title":"化学测验","description":"测试","opens":now()-60,"closes":now()+3600,"minutes":30,"private":private,"pause":true,"leaderboard":false,"invites":[" STUDENT@example.org "]})
 }
 impl Suite {
     async fn new() -> Self {
@@ -292,7 +292,9 @@ async fn race_timer_and_scan() {
     )
     .await;
     let board = t.get("student", &result).await;
-    assert_eq!(board["board"][0]["name"], "other");
+    assert_eq!(board["board"][0], json!({"rank":1,"me":false,"score":30.0}));
+    assert_eq!(board["board"][1]["me"], true);
+    assert!(!board["board"].to_string().contains("other"));
     assert_eq!(board["board"][1]["rank"], 2);
 }
 #[tokio::test]
@@ -322,7 +324,7 @@ async fn vault_is_write_only_and_authenticated() {
     t.post(
         "admin",
         "admin/tasks",
-        json!({"analyze":i,"read":i,"grade":i}),
+        json!({"analyze":i,"read":i,"grade":i,"calculate":i}),
     )
     .await;
     sqlx::query("UPDATE profiles SET provider='openai'")
@@ -370,4 +372,102 @@ fn rules() {
     for bad in [json!({"1":["B","B"]}), json!({"1":["Z"]}), json!({"0":[]})] {
         assert!(objective(&qs, &serde_json::from_value(bad).unwrap()).is_err());
     }
+}
+#[tokio::test]
+async fn pending_auto_publish_and_bound_calculation() {
+    let t = Suite::new().await;
+    let mut cfg = settings(false);
+    cfg["precheck"] = json!(false);
+    cfg["rules"] = json!("原始分乘以 0.5");
+    cfg["maximum"] = json!(50);
+    cfg["reports_early"] = json!(true);
+    let created = t
+        .post(
+            "teacher",
+            "exams",
+            json!({"meta":{"settings":cfg},"_files":["paper","key"]}),
+        )
+        .await;
+    let p = format!("exams/{}", created["id"].as_str().unwrap());
+    assert_eq!(
+        t.get("teacher", &format!("{p}/manage")).await["state"],
+        "analyzing"
+    );
+    assert_eq!(t.get("", "exams").await["items"], json!([]));
+    worker::tick(&t.s).await.unwrap();
+    let public = t.get("", &p).await;
+    assert_eq!(public["state"], "published");
+    assert_eq!(public["points"], 50.0);
+    assert!(public["settings"].get("rules").is_none());
+    let scan = t
+        .post(
+            "teacher",
+            &format!("{p}/import"),
+            json!({"meta":{"handle":"student"},"_files":["sheet"]}),
+        )
+        .await;
+    worker::tick(&t.s).await.unwrap();
+    let a = format!("attempts/{}", scan["id"].as_str().unwrap());
+    let review = format!("{a}/review");
+    let calc = format!("{a}/calculate");
+    let r = t.get("teacher", &review).await;
+    assert_eq!(r["calculation"]["score"], 30.0);
+    let mut input = json!({"version":r["version"],"answers":r["answers"],"marks":r["proposed"]});
+    let token = t.post("teacher", &calc, input.clone()).await;
+    input["token"] = token["token"].clone();
+    input["marks"]["4"] = json!({"points":50,"comment":"复核后报告"});
+    t.call("teacher", "POST", &review, input.clone(), 409).await;
+    let token = t.post("teacher", &calc, input.clone()).await;
+    input["token"] = token["token"].clone();
+    let result = t.post("teacher", &review, input.clone()).await;
+    assert_eq!(result["score"], 35.0);
+    let r = t.get("student", &format!("{p}/results")).await;
+    assert_eq!(r["raw"], 70.0);
+    assert_eq!(r["report"][3]["comment"], "复核后报告");
+    assert_eq!(r["report"].as_array().unwrap().len(), 4);
+    assert!(r.get("proposed").is_none());
+    let current = t.get("teacher", &review).await;
+    input["version"] = current["version"].clone();
+    input["marks"]["1"] = json!({"points":10,"comment":"更正识别分数"});
+    let token = t.post("teacher", &calc, input.clone()).await;
+    input["token"] = token["token"].clone();
+    let result = t.post("teacher", &review, input).await;
+    assert_eq!(result["score"], 40.0);
+    assert_eq!(
+        t.get("teacher", &review).await["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        t.get("student", &format!("{p}/results")).await["score"],
+        40.0
+    );
+}
+#[test]
+fn check_calculation_totals() {
+    let mut cfg: Settings = serde_json::from_value(settings(false)).unwrap();
+    cfg.rules = "scale".into();
+    cfg.maximum = Some(15.0);
+    let mut calc = Calculation {
+        score: 10.5,
+        explanation: "加权".into(),
+        parts: vec![
+            Component {
+                label: "卷一".into(),
+                points: 12.0,
+            },
+            Component {
+                label: "扣分".into(),
+                points: -1.5,
+            },
+        ],
+    };
+    assert!(calc.validate(&cfg).is_ok());
+    calc.score = 10.0;
+    assert!(calc.validate(&cfg).is_err());
+    calc.score = 16.0;
+    calc.parts[0].points = 17.5;
+    assert!(calc.validate(&cfg).is_err());
 }

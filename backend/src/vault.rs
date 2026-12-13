@@ -105,6 +105,13 @@ impl Vault {
         }
         Ok(Box::new(self.model(db, "read", None).await?))
     }
+    pub async fn calculator(&self, db: &SqlitePool) -> Result<Box<dyn ai::Calculator>> {
+        #[cfg(any(debug_assertions, test))]
+        if self.demo {
+            return Ok(Box::new(ai::demo::Demo));
+        }
+        Ok(Box::new(self.model(db, "calculate", None).await?))
+    }
     pub async fn grading(&self, db: &SqlitePool) -> Result<Box<dyn ai::Grading>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
@@ -198,6 +205,7 @@ pub struct Assign {
     analyze: String,
     read: String,
     grade: String,
+    calculate: String,
 }
 pub async fn assign(State(s): State<App>, u: User, Json(v): Json<Assign>) -> Reply {
     admin(&u)?;
@@ -206,6 +214,7 @@ pub async fn assign(State(s): State<App>, u: User, Json(v): Json<Assign>) -> Rep
         ("analyze", &v.analyze),
         ("read", &v.read),
         ("grade", &v.grade),
+        ("calculate", &v.calculate),
     ] {
         let n=sqlx::query("UPDATE tasks SET profile=? WHERE task=? AND EXISTS (SELECT 1 FROM profiles WHERE id=?)").bind(key).bind(task).bind(key).execute(&mut *tx).await?.rows_affected();
         check(n == 1, "请选择有效模型")?;

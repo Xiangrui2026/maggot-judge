@@ -1,0 +1,26 @@
+<div class="stack editor">
+@for(q of questions;track q;let i=$index){
+<section class="panel stack"><div class="row between wrap">
+<div class="row wrap"><b>第 {{i+1}} 题</b>@if(q.uncertain){<span class="warn">请核对分值</span>}<nz-select [ngModel]="q.kind" (ngModelChange)="change(q,$event)" [nzDisabled]="locked" style="min-width:110px">@for(k of types;track k){<nz-option [nzLabel]="kinds[k]" [nzValue]="k"/>}</nz-select>
+<label class="row">分值 <nz-input-number [(ngModel)]="q.points" [nzMin]="0.01" [nzMax]="10000" [nzPrecision]="2" [nzDisabled]="locked"/></label>
+@if(q.kind==='multi'){<label class="row">漏选分 <nz-input-number [(ngModel)]="q.partial" [nzMin]="0" [nzPrecision]="2" [nzDisabled]="locked"/></label>}
+</div>
+@if(!locked){<div class="row gap4"><button class="icon" aria-label="上移" [disabled]="!i" (click)="move(i,-1)"><mj-i n="moveUp"/></button><button class="icon" aria-label="下移" [disabled]="i===questions.length-1" (click)="move(i,1)"><mj-i n="moveDown"/></button><button class="icon danger" aria-label="删除题目" nz-popconfirm nzPopconfirmTitle="确定删除这道题？" (nzOnConfirm)="questions.splice(i,1)"><mj-i n="trash"/></button></div>}
+</div>
+@if(locked){<div class="pre" [mjMath]="q.text"></div>}@else{<textarea nz-input [(ngModel)]="q.text" [nzAutosize]="{minRows:2,maxRows:14}" placeholder="题干，支持 $...$ 公式"></textarea>}
+@if(q.kind==='written'){
+<label>参考答案与评分标准<textarea nz-input [(ngModel)]="q.rubric" [readonly]="locked" [nzAutosize]="{minRows:3,maxRows:16}" placeholder="请填写参考解法、评分要点和各步骤分值"></textarea></label>
+}@else{
+<p class="muted small">点击字母标记正确答案{{q.kind==='multi'?'，可选多个':''}}。{{q.kind==='multi'?'漏选分仅在选择了部分正确项且无错选时生效。':''}}</p>
+<label>学生可见的本题分析<textarea nz-input [(ngModel)]="q.rubric" [readonly]="locked" [nzAutosize]="{minRows:2,maxRows:8}" placeholder="填写解题思路和常见错误"></textarea></label><div class="opts-grid">@for(opt of q.options;track $index;let j=$index){
+<div class="row"><button class="letter" [attr.aria-pressed]="q.correct.includes(letter(j))" [attr.aria-label]="'正确答案 '+letter(j)" (click)="toggle(q,letter(j))" [disabled]="locked">{{letter(j)}}</button>
+@if(locked||q.kind==='bool'){<span [mjMath]="opt"></span>}@else{<input nz-input [(ngModel)]="q.options[j]" [placeholder]="'选项 '+letter(j)"/>}</div>}</div>
+@if(!locked&&q.kind!=='bool'){<div class="row"><button nz-button nzSize="small" (click)="q.options.push('')" [disabled]="q.options.length>=12">添加选项</button><button nz-button nzSize="small" [disabled]="q.options.length<=2" (click)="q.correct=[];q.options.pop()">移除末项</button></div>}}
+</section>}
+@if(!locked){<div class="row wrap"><button nz-button nzType="dashed" (click)="add()"><mj-i n="plus"/>添加题目</button><button nz-button (click)="open()"><mj-i n="book"/>从主观题库选择</button></div>}
+</div>
+<nz-modal [(nzVisible)]="bank" [nzFooter]="null" nzTitle="选择主观题" (nzOnCancel)="bank=false"><ng-container *nzModalContent>
+<input nz-input [(ngModel)]="term" placeholder="搜索题干或考试名称"/>
+<p class="hint">复用题目只会更新在线试题，请确保与原卷一致。</p>
+@for(b of filtered;track $index){<div class="note"><b>{{b.title}} · 第 {{b.number}} 题</b><p class="pre">{{b.question.text}}</p><button nz-button (click)="add(b.question)">添加到试卷</button></div>}@empty{<p class="hint">暂无匹配的主观题</p>}
+</ng-container></nz-modal>

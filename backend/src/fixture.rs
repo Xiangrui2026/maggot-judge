@@ -46,7 +46,12 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         &pdf(&["1. My answer: B", "2. Divide both sides by 2. x = 6/2 = 3."]),
     )
     .await?;
-    let q = s.vault.analysis(&s.db).await?.analyze(&paper, &key).await?;
+    let q = s
+        .vault
+        .analysis(&s.db)
+        .await?
+        .analyze(&paper, &key, "第 1 题 2 分，第 2 题 5 分")
+        .await?;
     validate_questions(&q)?;
     check(
         q.len() == 2 && q[0].correct == ["B"] && q[1].written(),
