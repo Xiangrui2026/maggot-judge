@@ -1,0 +1,219 @@
+//! Decode OpenAI-compatible SSE without storing or logging private reasoning,
+//! request bodies, upstream diagnostics or credentials. JSON-only gateways
+//! may ignore stream=true, so both encodings are accepted.
+use super::*;
+const MAX_TEXT: usize = 4 * 1024 * 1024;
+const MAX_WIRE: usize = 32 * 1024 * 1024;
+
+pub fn transport(e: reqwest::Error) -> Error {
+    if e.is_timeout() {
+        Error::unavailable("模型响应超时，请检查网关超时设置或换用响应更快的模型")
+    } else if e.is_connect() {
+        Error::unavailable("无法连接模型服务，请核对地址和网络")
+    } else {
+        Error::unavailable("读取模型响应时连接中断")
+    }
+}
+pub fn complete(reason: &str) -> Result<()> {
+    match reason {
+        "stop" | "end_turn" => Ok(()),
+        "length" | "max_tokens" => Err(Error::bad(
+            "模型已达到输出长度限制，请减少单次解析内容或调整模型上限",
+        )),
+        "content_filter" => Err(Error::bad(
+            "模型的内容策略阻止了本次请求，请核对文件或更换模型",
+        )),
+        _ => Err(Error::unavailable("模型响应提前结束，未收到完整结果")),
+    }
+}
+fn invalid() -> Error {
+    Error::unavailable("模型返回了无法读取的流式数据，请检查 Chat Completions 兼容性")
+}
+fn extract(value: &Value, out: &mut String) {
+    if let Some(s) = value.as_str() {
+        out.push_str(s)
+    } else if let Some(parts) = value.as_array() {
+        for p in parts {
+            if let Some(s) = p.get("text").and_then(Value::as_str) {
+                out.push_str(s)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Decoder {
+    wire: usize,
+    buffer: Vec<u8>,
+    event: Vec<u8>,
+    content: String,
+    stop: bool,
+    done: bool,
+    is_sse: Option<bool>,
+}
+impl Decoder {
+    fn push(&mut self, chunk: &[u8]) -> Result<()> {
+        self.wire += chunk.len();
+        check(self.wire <= MAX_WIRE, "模型响应过大，请减少单批题量")?;
+        self.buffer.extend_from_slice(chunk);
+        if self.is_sse.is_none() {
+            let Some(first) = self
+                .buffer
+                .iter()
+                .find(|b| !b.is_ascii_whitespace() && !matches!(b, 0xef | 0xbb | 0xbf))
+            else {
+                return Ok(());
+            };
+            self.is_sse = Some(!matches!(first, b'{' | b'['));
+        }
+        if self.is_sse == Some(false) {
+            return check(self.buffer.len() <= MAX_TEXT, "模型响应过长");
+        }
+        let mut start = 0;
+        while let Some(n) = self.buffer[start..].iter().position(|b| *b == b'\n') {
+            let end = start + n;
+            let line = self.buffer[start..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&self.buffer[start..end]);
+            let line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
+            if line.is_empty() {
+                self.process()?;
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                let data = data.strip_prefix(b" ").unwrap_or(data);
+                if !self.event.is_empty() {
+                    self.event.push(b'\n');
+                }
+                self.event.extend_from_slice(data);
+            }
+            start = end + 1;
+            if self.done {
+                break;
+            }
+        }
+        self.buffer.drain(..start);
+        check(
+            self.buffer.len() + self.event.len() <= MAX_TEXT,
+            "模型的单条流式消息过长",
+        )
+    }
+    fn process(&mut self) -> Result<()> {
+        if self.event.is_empty() || self.done {
+            return Ok(());
+        }
+        let input = std::mem::take(&mut self.event);
+        let line = std::str::from_utf8(&input).map_err(|_| invalid())?.trim();
+        if line == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        if line.is_empty() {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(line).map_err(|_| invalid())?;
+        if value.get("error").is_some_and(|err| !err.is_null()) {
+            return Err(Error::unavailable(
+                "模型在生成期间返回错误，已保留已完成的部分",
+            ));
+        }
+        let Some(choice) = value["choices"].as_array().and_then(|c| c.first()) else {
+            return Ok(());
+        };
+        if !self.stop {
+            if choice["delta"]["content"].is_null() {
+                extract(&choice["message"]["content"], &mut self.content)
+            } else {
+                extract(&choice["delta"]["content"], &mut self.content)
+            }
+        }
+        check(self.content.len() <= MAX_TEXT, "模型输出超过限制")?;
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+            complete(reason)?;
+            self.stop = true;
+        }
+        Ok(())
+    }
+    fn finish(mut self, anthropic: bool) -> Result<String> {
+        if self.is_sse == Some(true) {
+            if !self.done {
+                self.push(b"\n\n")?;
+            }
+            if !self.stop && !self.done {
+                return Err(Error::unavailable("模型流式响应中断，未收到结束标记"));
+            }
+        } else {
+            let bytes = self
+                .buffer
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&self.buffer);
+            let value: Value = serde_json::from_slice(bytes)
+                .map_err(|_| Error::unavailable("模型未返回可用的 JSON 数据"))?;
+            if anthropic {
+                complete(value["stop_reason"].as_str().unwrap_or_default())?;
+                extract(&value["content"], &mut self.content);
+            } else {
+                let choice = &value["choices"][0];
+                complete(choice["finish_reason"].as_str().unwrap_or_default())?;
+                extract(&choice["message"]["content"], &mut self.content);
+            }
+        }
+        if self.content.trim().is_empty() {
+            return Err(Error::unavailable(
+                "模型返回空内容，请检查服务商是否支持图文输入与标准输出",
+            ));
+        }
+        Ok(self.content)
+    }
+}
+pub async fn receive(mut res: reqwest::Response, anthropic: bool) -> Result<String> {
+    let mut d = Decoder::default();
+    while let Some(chunk) = res.chunk().await.map_err(transport)? {
+        d.push(&chunk)?;
+        if d.done || d.stop {
+            break;
+        }
+    }
+    d.finish(anthropic)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fragmented_stream() {
+        let input = concat!(
+            ": ping\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"discard\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"text\\\":\\\"化\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"学\\\"}\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[]}\n\ndata: [DONE]\n\n"
+        );
+        for n in 1..=input.len() {
+            let mut d = Decoder::default();
+            for chunk in input.as_bytes().chunks(n) {
+                d.push(chunk).unwrap();
+            }
+            assert_eq!(d.finish(false).unwrap(), "{\"text\":\"化学\"}");
+        }
+    }
+    #[test]
+    fn rejects_partial_and_accepts_json_fallback() {
+        let mut partial = Decoder::default();
+        partial
+            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+            .unwrap();
+        assert!(partial.finish(false).is_err());
+        let mut done = Decoder::default();
+        done.push(
+            b"  {\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+        )
+        .unwrap();
+        assert_eq!(done.finish(false).unwrap(), "ok");
+        let mut limit = Decoder::default();
+        assert!(
+            limit
+                .push(b"data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n")
+                .unwrap_err()
+                .1
+                .contains("长度")
+        );
+    }
+}

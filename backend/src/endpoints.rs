@@ -90,7 +90,8 @@ pub fn normalize(provider: &str, raw: &str) -> Result<String> {
 }
 pub async fn client(endpoint: &str) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(240))
+        .timeout(Duration::from_secs(1200))
+        .read_timeout(Duration::from_secs(320))
         .connect_timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)

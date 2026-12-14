@@ -225,7 +225,21 @@ export interface Question {
   page?: number;
   uncertain?: boolean;
 }
+export interface AnalysisProgress {
+  stage: 'queued' | 'render' | 'outline' | 'answers' | 'match' | 'extract' | 'validate' | 'score';
+  done: number;
+  total: number;
+  detail: string;
+  saved: number;
+  tries: number;
+  updated: number;
+  started: number;
+  due: number;
+  ahead?: number;
+  error?: string;
+}
 export interface Exam extends Summary {
+  analysis?: AnalysisProgress;
   pageCount: number;
   promptRevision: number;
   paper: string;

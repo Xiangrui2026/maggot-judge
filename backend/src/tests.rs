@@ -805,3 +805,166 @@ async fn duplicates_isolate_students_and_failed_reanalysis_keeps_previous_draft(
         assert_eq!(original[key], still_live[key]);
     }
 }
+
+#[tokio::test]
+async fn embedded_color_picture_and_image_only_scan_are_preserved() {
+    let t = Suite::new().await;
+    for scan in [false, true] {
+        let (pages, words) = papers::render(&t.s, &fixture::bitmap(scan), true)
+            .await
+            .unwrap();
+        let layout = layout::detect(&pages, &words).unwrap();
+        let mut qs:Questions=serde_json::from_value(json!([{"text":"1. Colors","kind":"written","page":1,"points":3,"rubric":"blue and orange"}])).unwrap();
+        layout::reconcile(&mut qs, &layout, 1).unwrap();
+        assert!(qs[0].uncertain && qs[0].text.contains("[[图1]]"));
+        let crops = figures::materialize(&pages, &mut qs).unwrap();
+        validate_questions(&qs).unwrap();
+        assert_eq!(crops.len(), 1);
+        assert_eq!(crops[0].0.rect == figures::WHOLE, scan);
+        let rgb = image::load_from_memory(&crops[0].1).unwrap().to_rgb8();
+        let count = |blue: bool| {
+            rgb.pixels()
+                .filter(|p| {
+                    if blue {
+                        p[2] > 120 && p[0] < 70
+                    } else {
+                        p[0] > 160 && p[2] < 80
+                    }
+                })
+                .count()
+        };
+        assert!(count(true) > 5000 && count(false) > 5000);
+    }
+}
+#[tokio::test]
+async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Model {
+        split: AtomicBool,
+        fail: AtomicBool,
+        indexes: AtomicUsize,
+        plans: AtomicUsize,
+        calls: [AtomicUsize; 9],
+        fragments: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ai::Analysis for Model {
+        fn planner(&self) -> Option<&dyn ai::DocumentModel> {
+            Some(self)
+        }
+        async fn analyze(&self, _: ai::AnalysisInput<'_>) -> Result<Questions> {
+            panic!("27 pages must not be sent at once")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ai::DocumentModel for Model {
+        async fn step(
+            &self,
+            _: &str,
+            brief: &str,
+            groups: &[(&str, &ai::Pages)],
+            field: &str,
+        ) -> Result<Value> {
+            assert!(groups.iter().all(|(_, g)| g.len() <= 3));
+            assert!(groups.iter().map(|(_, g)| g.len()).sum::<usize>() <= 5);
+            match field {
+                "pages" => {
+                    self.indexes.fetch_add(1, SeqCst);
+                    if self.split.swap(false, SeqCst) {
+                        return Err(Error::unavailable("HTTP 504"));
+                    }
+                    Ok(json!(groups[0].1.iter().map(|v|json!({"page":v[0],"summary":"原始页码与题号","figures":if v[0]==9{1}else{0}})).collect::<Vec<_>>()))
+                }
+                "items" => {
+                    if self.plans.fetch_add(1, SeqCst) == 0 {
+                        return Ok(json!([{"label":"第1题","paper":[1],"key":[1]}]));
+                    }
+                    assert!(brief.contains("规划遗漏试卷第 2 页"));
+                    Ok(json!((1..=9).map(|n|json!({"label":format!("第 {n} 题"),"paper":[n],"key":[n*2-1,n*2]})).collect::<Vec<_>>()))
+                }
+                "questions" => {
+                    let data: Value = serde_json::from_str(brief).unwrap();
+                    let n = data["paper_pages"][0].as_u64().unwrap() as usize;
+                    self.calls[n - 1].fetch_add(1, SeqCst);
+                    if n == 4 && self.fail.swap(false, SeqCst) {
+                        return Err(Error::unavailable("模型服务限流"));
+                    }
+                    if n == 7 && !data["answer_fragments"].as_array().unwrap().is_empty() {
+                        assert_eq!(groups.len(), 1);
+                        assert_eq!(data["answer_fragments"].as_array().unwrap().len(), 2);
+                    } else if n == 7 {
+                        return Err(Error::unavailable("上游超时 HTTP 504"));
+                    }
+                    Ok(
+                        json!([{"kind":"written","page":n,"points":10,"rubric":"评分说明","text":format!("第 {n} 题")}]),
+                    )
+                }
+                "fragment" => {
+                    self.fragments.fetch_add(1, SeqCst);
+                    Ok(json!("参考步骤和公式"))
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }
+    let t = Suite::new().await;
+    let path = t.published(false, false).await;
+    let eid = path.strip_prefix("exams/").unwrap();
+    let exam = db::exam(&mut t.s.db.acquire().await.unwrap(), eid)
+        .await
+        .unwrap();
+    let paper = (1u8..=9).map(|n| vec![n]).collect::<Vec<_>>();
+    let key = (1u8..=18).map(|n| vec![n]).collect::<Vec<_>>();
+    let layout = layout::Layout::default();
+    let input = ai::AnalysisInput {
+        system: "测试",
+        note: "跨页",
+        scoring: "每题十分",
+        paper: &paper,
+        key: &key,
+        layout: &layout,
+    };
+    let model = Model {
+        split: AtomicBool::new(true),
+        fail: AtomicBool::new(true),
+        indexes: AtomicUsize::new(0),
+        plans: AtomicUsize::new(0),
+        calls: Default::default(),
+        fragments: AtomicUsize::new(0),
+    };
+    let run = agent::Run::start(&t.s, &exam, 110, b"Q", b"A", input.system)
+        .await
+        .unwrap();
+    let e = run.process(&model, input).await.unwrap_err();
+    assert!(e.1.contains("限流") && e.1.contains("第 4"));
+    let status = agent::status(&mut t.s.db.acquire().await.unwrap(), eid)
+        .await
+        .unwrap();
+    assert_eq!(status["stage"], "extract");
+    assert_eq!(status["done"], 3);
+    assert_eq!(status["total"], 9);
+    assert_eq!(model.indexes.load(SeqCst), 11);
+    // Simulate a new job and a restarted process.
+    let resumed = agent::Run::start(&t.s, &exam, 111, b"Q", b"A", input.system)
+        .await
+        .unwrap();
+    let qs = resumed.process(&model, input).await.unwrap();
+    assert_eq!(qs.len(), 9);
+    assert!(qs[8].uncertain && qs[8].text.contains("[[图1]]"));
+    assert_eq!(model.indexes.load(SeqCst), 11);
+    assert_eq!(model.plans.load(SeqCst), 2);
+    assert_eq!(model.fragments.load(SeqCst), 2);
+    for (i, c) in model.calls.iter().enumerate() {
+        assert_eq!(c.load(SeqCst), if matches!(i, 3 | 6) { 2 } else { 1 });
+    }
+    // A different answer key must never reuse old private notes.
+    let _ = agent::Run::start(&t.s, &exam, 112, b"Q", b"B", input.system)
+        .await
+        .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM analysis_parts WHERE exam=?")
+        .bind(eid)
+        .fetch_one(&t.s.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}

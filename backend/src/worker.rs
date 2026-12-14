@@ -49,9 +49,18 @@ pub async fn tick(s: &App) -> Result<bool> {
     };
     if let Err(err) = result {
         let mut tx = write(s).await?;
-        if err.0 == StatusCode::SERVICE_UNAVAILABLE && j.tries < 2 {
+        let tries = sqlx::query_scalar::<_, i64>("SELECT tries FROM jobs WHERE seq=?")
+            .bind(j.seq)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(j.tries);
+        if j.exam == j.target {
+            sqlx::query("UPDATE analysis_runs SET progress=json_set(progress,'$.error',?),updated=? WHERE exam=? AND job=?")
+              .bind(&err.1).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
+        }
+        if err.0 == StatusCode::SERVICE_UNAVAILABLE && tries < 2 {
             sqlx::query("UPDATE jobs SET tries=tries+1,due=? WHERE seq=?")
-                .bind(now() + [10, 45][j.tries as usize])
+                .bind(now() + [10, 45][tries as usize])
                 .bind(j.seq)
                 .execute(&mut *tx)
                 .await?;
@@ -116,6 +125,12 @@ async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
 }
 async fn analyze(s: &App, j: &Job) -> Result<()> {
     let raw = source(s, j, "paper").await?;
+    let key_raw = source(s, j, "key").await?;
+    let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
+    let system = j.analysis_system.as_deref().unwrap_or(prompts::DEFAULT);
+    let run = agent::Run::start(s, &e, j.seq, &raw, &key_raw, system).await?;
+    run.progress("render", "读取试卷、识别文字和图形区域", 0, 1)
+        .await?;
     let (paper, tsv) = papers::render(s, &raw, true)
         .await
         .map_err(|e| e.context("试卷 PDF"))?;
@@ -126,24 +141,23 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     })
     .await
     .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
-    let key = papers::images(s, &source(s, j, "key").await?)
+    let key = papers::images(s, &key_raw)
         .await
         .map_err(|e| e.context("答案 PDF"))?;
-    let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
-    let mut qs = s
-        .vault
-        .analysis(&s.db)
-        .await?
-        .analyze(ai::AnalysisInput {
-            paper: &paper,
-            key: &key,
-            scoring: &e.settings.scoring,
-            note: &e.settings.parse_note,
-            system: j.analysis_system.as_deref().unwrap_or(prompts::DEFAULT),
-            layout: &layout,
-        })
-        .await?;
+    drop(key_raw);
+    let model = s.vault.analysis(&s.db).await?;
+    let input = ai::AnalysisInput {
+        paper: &paper,
+        key: &key,
+        scoring: &e.settings.scoring,
+        note: &e.settings.parse_note,
+        system,
+        layout: &layout,
+    };
+    let mut qs = run.process(model.as_ref(), input).await?;
     drop(key);
+    run.progress("validate", "核对题号、公式、配图、选项和分值", 0, 1)
+        .await?;
     layout::reconcile(&mut qs, &layout, paper.len())?;
     let (qs, assets, paper) = tokio::task::spawn_blocking(move || {
         figures::materialize(&paper, &mut qs).map(|assets| (qs, assets, paper))
@@ -170,6 +184,8 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     } else if e.settings.closes <= now() {
         Some("考试截止时间已过，请修改并发布。".to_string())
     } else if e.settings.scaled() {
+        run.progress("score", "按教师的折算规则进行满分试算", 0, 1)
+            .await?;
         validate_scale(s, &e.settings, &qs)
             .await
             .err()
@@ -187,6 +203,10 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
         sqlx::query("UPDATE OR REPLACE documents SET slot=substr(slot,5) WHERE exam=? AND slot IN ('new-paper','new-key')")
           .bind(&j.exam).execute(&mut *tx).await?;
     }
+    sqlx::query("DELETE FROM analysis_runs WHERE exam=?")
+        .bind(&j.exam)
+        .execute(&mut *tx)
+        .await?;
     figures::store_pages(&mut tx, &j.exam, &paper).await?;
     figures::replace_assets(&mut tx, &j.exam, &assets).await?;
     set_questions(&mut tx, &j.exam, &qs).await?;

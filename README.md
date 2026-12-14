@@ -33,6 +33,8 @@ npm.cmd start
 
 [模型接口](backend/src/ai.rs)分为 Analysis（试卷解析）、Recognition（扫描答题卡识别）、Grading（主观题评分）和 Calculator（Markdown 成绩折算）。客观题按题目规则在 Rust 中计分，分数以百分之一分为单位存储。主观题、扫描卷和自定义折算需要教师复核。成绩修改保留历史记录。
 
+长卷由[分批解析模块](backend/src/agent.rs)处理。模型只接收指定页面或目录，无权访问文件系统、数据库或任意工具。处理结果按输入指纹暂存，失败时可缩小批次继续。兼容服务支持[流式和普通 JSON 响应](backend/src/stream.rs)。
+
 通过 OIDC 授权码与 PKCE 登录。受保护的请求会校验 IAM 会话与当前角色。只有布尔属性 `iam-teacher` 为真的用户能创建考试。仅通过双因素验证的最高管理员可分配模型、更新 API Key 和编辑[解析系统提示词](backend/src/analysis-default.md)。支持内置服务和公网 HTTPS 的 OpenAI 兼容服务，详见[配置说明](docs/guide.md#自定义-openai-兼容服务)。
 
 模型密钥由后端使用 AES-256-GCM 加密。主密钥 `JUDGE_MASTER` 由部署方生成，取 32 个随机字节的 Base64 值。它与 `OIDC_SECRET`、`IAM_DB`、`IDENTITY_DB`、`SHIKU_DB` 一起保存在服务器受限环境文件中。应单独安全备份主密钥和数据库。严禁将真实凭据、试卷、名单、答卷、数据库和运行日志提交到 Git。
@@ -55,7 +57,7 @@ npm.cmd run e2e
 
 测试使用独立数据库、模拟身份和合成 PDF。真实模型验收可以在配置好模型的服务端运行 `/app/judge --ai-smoke`，会使用生成的样卷向已分配的服务发起计费请求，不读取学生答卷。
 
-[GitHub Actions](.github/workflows) 运行格式、数据库接口、Rust、Angular、浏览器和 Linux 发布构建检查。主分支通过后，工作流将二进制、静态资源、提交号和校验和发布到 `production` 分支。服务器定时拉取并校验制品，启动容器后检查 `/api/health`。服务器密码与模型密钥无需上传 GitHub。数据库迁移前应先备份，回退到旧程序时需确认表结构兼容性。
+[GitHub Actions](.github/workflows) 运行格式、数据库接口、Rust、Angular、浏览器和 Linux 发布构建检查。主分支通过后，工作流将二进制、静态资源、提交号和校验和发布到 `production` 分支。服务器定时拉取并校验制品，启动容器后检查 `/api/health`。服务器密码与模型密钥无需上传 GitHub。部署主机需要 Python 3 及 sqlite3 模块。发布前请备份数据库。脚本会记录成功版本的数据库迁移编号，只有前后编号一致且已确认上一版支持该编号时才自动回退。跨版本迁移后应先排查新程序或部署兼容修复，避免运行不兼容的旧程序。
 
 ## 许可
 

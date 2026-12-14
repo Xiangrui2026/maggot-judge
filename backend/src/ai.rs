@@ -11,6 +11,7 @@ pub trait Calculator: Send + Sync {
     async fn calculate(&self, settings: &Settings, rows: &Value) -> Result<Calculation>;
 }
 pub type Pages = [Vec<u8>];
+#[derive(Clone, Copy)]
 pub struct AnalysisInput<'a> {
     pub paper: &'a Pages,
     pub key: &'a Pages,
@@ -37,7 +38,33 @@ impl AnalysisInput<'_> {
 }
 #[async_trait]
 pub trait Analysis: Send + Sync {
+    fn planner(&self) -> Option<&dyn DocumentModel> {
+        None
+    }
     async fn analyze(&self, input: AnalysisInput<'_>) -> Result<Questions>;
+}
+/// Bounded document turns. The worker alone selects the allowed input pages.
+#[async_trait]
+pub trait DocumentModel: Send + Sync {
+    async fn step(
+        &self,
+        policy: &str,
+        brief: &str,
+        images: &[(&str, &Pages)],
+        field: &str,
+    ) -> Result<Value>;
+}
+#[async_trait]
+impl DocumentModel for Vision {
+    async fn step(
+        &self,
+        policy: &str,
+        brief: &str,
+        images: &[(&str, &Pages)],
+        field: &str,
+    ) -> Result<Value> {
+        self.invoke(policy, brief, images, field).await
+    }
 }
 #[async_trait]
 pub trait Recognition: Send + Sync {
@@ -137,6 +164,9 @@ impl Vision {
         let custom = self.protocol == Protocol::Compatible;
         let client = endpoints::client(if custom { &self.endpoint } else { "" }).await?;
         let mut req = client.post(&self.endpoint);
+        if matches!(field, "ok" | "calculation") {
+            req = req.timeout(Duration::from_secs(225));
+        }
         let payload = if self.protocol == Protocol::Anthropic {
             req = req
                 .header("x-api-key", &self.secret)
@@ -151,6 +181,7 @@ impl Vision {
             };
             let mut body = json!({"model":self.model,"messages":[{"role":"system","content":system},{"role":"user","content":null}]});
             body["messages"][1]["content"] = user;
+            body["stream"] = json!(true);
             if !custom {
                 body["max_tokens"] = json!(16384);
                 body["response_format"] = json!({"type":"json_object"});
@@ -160,12 +191,32 @@ impl Vision {
             }
             body
         };
-        let req = req.json(&payload);
-        drop(payload);
         let mut res = req
+            .try_clone()
+            .ok_or_else(|| Error::bad("模型请求参数无效"))?
+            .json(&payload)
             .send()
             .await
-            .map_err(|_| Error::unavailable("模型连接超时或网络不可用"))?;
+            .map_err(stream::transport)?;
+        // Some compatible backends explicitly reject the stream option. Retry
+        // in plain mode only after a rejected request, never after a timeout.
+        if custom && matches!(res.status().as_u16(), 400 | 422 | 501) {
+            let mut reason = Vec::new();
+            while let Ok(Some(chunk)) = res.chunk().await {
+                if reason.len() + chunk.len() > 16384 {
+                    break;
+                }
+                reason.extend_from_slice(&chunk);
+            }
+            if String::from_utf8_lossy(&reason)
+                .to_lowercase()
+                .contains("stream")
+            {
+                let mut plain = payload;
+                plain.as_object_mut().unwrap().remove("stream");
+                res = req.json(&plain).send().await.map_err(stream::transport)?;
+            }
+        }
         if !res.status().is_success() {
             return Err(match res.status().as_u16() {
                 401 | 403 => Error::bad("模型认证失败，请联系管理员检查密钥"),
@@ -174,33 +225,16 @@ impl Vision {
                 400 | 422 => Error::bad("模型拒绝输入，请核对模型名称、图片支持和上下文长度"),
                 413 => Error::bad("模型请求过大，请减少页数或压缩 PDF"),
                 402 => Error::bad("模型账户余额不足"),
-                429 | 500..=599 => Error::unavailable("模型暂时繁忙"),
+                408 | 504 => {
+                    Error::unavailable("上游模型网关超时（HTTP 504/408），请稍后重试或切换模型")
+                }
+                429 => Error::unavailable("模型服务限流（HTTP 429），稍后重试"),
+                500..=599 => Error::unavailable("模型服务暂时不可用（HTTP 5xx）"),
                 _ => Error::bad("模型拒绝请求，请检查文件和模型配置"),
             });
         }
-        let mut bytes = vec![];
-        while let Some(chunk) = res
-            .chunk()
-            .await
-            .map_err(|_| Error::unavailable("模型连接中断"))?
-        {
-            check(bytes.len() + chunk.len() < 4 * 1024 * 1024, "模型响应过长")?;
-            bytes.extend_from_slice(&chunk)
-        }
+        let output = stream::receive(res, self.protocol == Protocol::Anthropic).await?;
         let malformed = || Error::unavailable("模型未返回完整的结构化数据");
-        let response: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-        let output = if self.protocol == Protocol::Anthropic {
-            check(response["stop_reason"] == "end_turn", "模型未生成完整结果")?;
-            &response["content"][0]["text"]
-        } else {
-            check(
-                response["choices"][0]["finish_reason"] == "stop",
-                "模型未生成完整结果",
-            )?;
-            &response["choices"][0]["message"]["content"]
-        }
-        .as_str()
-        .ok_or_else(malformed)?;
         let output = output.trim();
         let output = output
             .strip_prefix("```json")
@@ -222,20 +256,117 @@ impl Vision {
 }
 #[async_trait]
 impl Analysis for Vision {
+    fn planner(&self) -> Option<&dyn DocumentModel> {
+        Some(self)
+    }
     async fn analyze(&self, input: AnalysisInput<'_>) -> Result<Questions> {
         let (system, user) = input.messages();
-        self.invoke(
-            &system,
-            &user,
-            &[
-                ("试题卷，可提取图片", input.paper),
-                ("参考答案，禁止作为公开图片来源", input.key),
-            ],
-            "questions",
-        )
-        .await
+        let raw: Value = self
+            .invoke(
+                &system,
+                &user,
+                &[
+                    ("试题卷，可提取图片", input.paper),
+                    ("参考答案，禁止作为公开图片来源", input.key),
+                ],
+                "questions",
+            )
+            .await?;
+        parse_questions(raw)
     }
 }
+
+// Report a concrete question and field without echoing model output (which can
+// include private material). Recover missing crop coordinates with the source
+// page so invalid geometry alone doesn't discard otherwise valid questions.
+pub fn parse_questions(input: Value) -> Result<Questions> {
+    let Value::Array(items) = input else {
+        return Err(Error::bad(
+            "模型没有返回题目列表，请检查解析提示词与模型的 JSON 支持",
+        ));
+    };
+    check(
+        !items.is_empty() && items.len() <= 200,
+        "本卷没有识别到题目，或超过 200 题。请核对材料和页码。",
+    )?;
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut item)| {
+            let issue = |message: &str| {
+                Error::bad(format!(
+                    "第 {} 题 · {message}。请核对原卷并补充本卷提示后重试",
+                    index + 1
+                ))
+            };
+            let kind = item.get("kind").and_then(Value::as_str);
+            if !matches!(kind, Some("single" | "multi" | "bool" | "written")) {
+                return Err(issue("无法判断题型，请指定单选、多选、判断或主观题"));
+            }
+            if item.get("text").and_then(Value::as_str).is_none() {
+                return Err(issue("无法提取题干，请说明题目所在的页码与位置"));
+            }
+            if item
+                .get("points")
+                .and_then(Value::as_f64)
+                .is_none_or(|v| v <= 0.)
+            {
+                return Err(issue("模型未确定正数分值，请在逐题评分说明中写明分数"));
+            }
+            for (key, why) in [
+                ("options", "选项应按原卷顺序排列"),
+                ("correct", "答案必须为选项字母列表"),
+            ] {
+                if let Some(val) = item.get(key)
+                    && !val
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string))
+                {
+                    return Err(issue(why));
+                }
+            }
+            if let Some(raw) = item.get_mut("figures") {
+                let list = raw
+                    .as_array_mut()
+                    .ok_or_else(|| issue("配图列表不完整，请注明原图和选项的位置"))?;
+                for figure in list {
+                    if !figure.is_object() {
+                        *figure = json!({});
+                    }
+                    // Discard any external identifier. Only the local cropper assigns IDs.
+                    figure["id"] = json!("");
+                    if !figure["page"].as_u64().is_some_and(|n| n <= 50) {
+                        figure["page"] = json!(0);
+                    }
+                    if !figure["alt"].is_string() {
+                        figure["alt"] = json!("");
+                    }
+                    if !figure["rect"].as_array().is_some_and(|v| {
+                        v.len() == 4 && v.iter().all(|n| n.as_u64().is_some_and(|n| n <= 1000))
+                    }) {
+                        figure["rect"] = json!([0, 0, 0, 0]);
+                    }
+                }
+            }
+            serde_json::from_value::<Question>(item)
+                .map_err(|_| issue("模型返回的题目格式有误，请核对页码、漏选分与评分说明"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_names_the_bad_question_and_preserves_unlocated_images() {
+    let first = json!({"kind":"written","text":"实验装置 [[图1]]","points":5,"figures":[{"page":1,"rect":[0.1,200,500,600]}]});
+    let second = json!({"kind":"single","text":"test","points":"ten"});
+    let err = parse_questions(json!([first, second])).unwrap_err();
+    assert!(err.1.contains("第 2 题") && err.1.contains("分值"));
+    let mut qs = parse_questions(json!([first])).unwrap();
+    layout::reconcile(&mut qs, &layout::Layout::default(), 1).unwrap();
+    assert_eq!(qs[0].figures[0].rect, figures::WHOLE);
+    assert!(qs[0].uncertain);
+}
+
 #[async_trait]
 impl Recognition for Vision {
     async fn read(&self, qs: &[Question], sheet: &Pages) -> Result<Answers> {

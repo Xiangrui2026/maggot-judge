@@ -50,7 +50,7 @@ async function editRich(p: Page, label: string, value: string, markdown = false)
   await modal.getByText('应用修改').click();
   await expect(modal).toHaveCount(0);
 }
-async function download(p: Page, file: string) {
+async function download(p: Page, file: string, minPages = 2) {
   const ready = p.waitForEvent('download', { timeout: 90000 });
   await p.getByRole('button', { name: '下载 PDF 报告' }).click();
   const dl = await ready;
@@ -61,7 +61,12 @@ async function download(p: Page, file: string) {
   ).PDFDocument.load(
     await (await import('node:fs/promises')).readFile(test.info().outputPath(file + '.pdf'))
   );
-  expect(doc.getPageCount()).toBeGreaterThanOrEqual(2);
+  expect(doc.getPageCount()).toBeGreaterThanOrEqual(minPages);
+  if (minPages === 1) expect(doc.getPageCount()).toEqual(1);
+  for (const leaf of doc.getPages()) {
+    expect(leaf.getWidth()).toBeCloseTo(595.28, 1);
+    expect(leaf.getHeight()).toBeCloseTo(841.89, 1);
+  }
   expect(doc.getTitle()).toContain('个人成绩报告');
 }
 async function width(p: Page) {
@@ -241,6 +246,14 @@ test('admin controls the versioned system prompt and isolated custom providers',
   await expect(page.locator('.endpoint')).toContainText('models.example.org/v1/chat/completions');
   const res = await page.request.get('/api/admin/models');
   expect(await res.text()).not.toContain(secret);
+  for (const select of await page.locator('.assign nz-select').all()) {
+    await select.click();
+    await page.locator('nz-option-item:visible').filter({ hasText: 'custom-vision' }).click();
+  }
+  await page.getByRole('button', { name: '保存分配' }).click();
+  await expect(page.getByText('任务模型已更新')).toBeVisible();
+  await page.reload();
+  await expect(page.locator('.assign nz-select-item').filter({ hasText: 'custom-vision' })).toHaveCount(4);
   await shot(page, 'custom-model');
 });
 test('original art, teacher cropping, editable tables and private illustrated PDF', async ({
@@ -333,6 +346,181 @@ test('original art, teacher cropping, editable tables and private illustrated PD
   await expect(student.locator('.report .paper-figure')).toHaveCount(4);
   await width(student);
   await download(student, 'art');
+  await expect(page.getByRole('button', { name: '用原卷建副本' })).toBeVisible();
+  await page.getByRole('button', { name: '用原卷建副本' }).click();
+  await page.locator('.ant-modal-footer .ant-btn-primary').click();
+  await page.waitForURL('**/manage/*?copy=1');
+  await expect(page.locator('#title')).toHaveValue(/副本/);
+  await page.getByText(/试题与评分 · 4/).click();
+  await expect(page.locator('.editor .paper-figure')).toHaveCount(4);
+  await expect(page.locator('.editor table')).toContainText('温度');
+  await expect(page.getByText('批量上传答卷')).toHaveCount(0);
+  await expect(student.locator('.report .paper-figure')).toHaveCount(4);
   await student.close();
   expect(errors).toEqual([]);
+});
+
+test('report release, missed questions, equations, tables and full export from filtered results', async ({
+  page,
+}) => {
+  await login(page, 'student');
+  const twoDaysAgo = Math.floor(Date.now() / 1000) - 86400 * 2;
+  const exam = {
+    id: 'demo-report',
+    settings: { title: '化学竞赛模拟卷 · 反应速率与平衡', maximum: 100 },
+    author: '化学教研组',
+  };
+  const summary = {
+    exam,
+    state: 'graded',
+    rank: 3,
+    score: 87.5,
+    max: 100,
+    raw: 44,
+    objective: 18,
+    written: 26,
+    submitted: twoDaysAgo,
+    board: [
+      { score: 99.99, rank: 1, me: false },
+      { score: 91.23, rank: 2, me: false },
+      { score: 87.5, rank: 3, me: true },
+    ],
+  };
+  const report = [
+    {
+      number: 1,
+      question: {
+        kind: 'single',
+        points: 8,
+        text: '在恒温条件下，加入合适的催化剂，对可逆反应的影响是',
+        options: ['增大平衡常数', '只加快正反应', '降低反应的活化能', '提高平衡时产物的浓度'],
+      },
+      points: 8,
+      answer: ['C'],
+      correct: ['C'],
+      comment: '判断正确。催化剂改变反应路径，使体系更快达到平衡。温度不变时，平衡常数保持不变。',
+    },
+    {
+      number: 2,
+      question: {
+        kind: 'multi',
+        points: 12,
+        text: '对放热反应 $\\ce{N2(g) + 3H2(g) <=> 2NH3(g)}$，哪些操作能使平衡向右移动？',
+        options: ['恒温压缩容器体积', '恒容加入氦气', '移走部分氨气', '降低温度'],
+      },
+      points: 10,
+      answer: ['A', 'C'],
+      correct: ['A', 'C', 'D'],
+      comment: '正确考虑了压强和浓度对平衡的影响。还应留意题干中的“放热”，降温有利于放热方向，漏选 D。',
+    },
+    {
+      number: 3,
+      question: {
+        kind: 'written',
+        points: 30,
+        text:
+          '恒温下测得反应物的浓度与时间如下。请判断反应级数，计算速率常数并注明单位。' +
+          '\n\n| 时间 / s | 0 | 20 | 40 | 60 |\n| --- | --- | --- | --- | --- |\n| 浓度 / (mol·L⁻¹) | 0.80 | 0.40 | 0.20 | 0.10 |',
+      },
+      points: 26,
+      answer: [],
+      comment:
+        '每隔 20 s 浓度减半，你正确判断为一级反应，并写出了半衰期公式。\n\n$$k=\\frac{\\ln 2}{t_{1/2}}=0.0347\\,\\mathrm{s}^{-1}$$\n\n计算结果正确，末行遗漏速率常数的单位，扣 4 分。建议最后用量纲再核对一遍。',
+    },
+  ];
+  const calculation = {
+    score: 87.5,
+    parts: [
+      { label: '客观题', points: 22.5 },
+      { label: '主观题', points: 65 },
+    ],
+    explanation: '客观题 18 ÷ 20 × 25 + 主观题 26 ÷ 30 × 75 = 87.5 分。',
+  };
+  let open = false;
+  await page.route('**/api/exams/demo-report/results', (r) =>
+    r.fulfill({ json: open ? { ...summary, report, calculation } : summary })
+  );
+  await page.goto('/results/demo-report');
+  await expect(page.locator('h1')).toHaveText(exam.settings.title);
+  await expect(page.locator('.report')).toHaveCount(0);
+  await expect(page.locator('body')).toContainText('当前可下载成绩摘要');
+  await download(page, 'summary', 1);
+  open = true;
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.locator('.report')).toHaveCount(3);
+  await expect(page.locator('.report table tbody')).toContainText('0.80');
+  await expect(page.locator('.report .katex')).toHaveCount(2);
+  await expect(page.locator('.formula-unparsed')).toHaveCount(0);
+  await page.getByRole('button', { name: '跳到第 3 题', exact: false }).click();
+  await expect(page.locator('#analysis-3')).toBeFocused();
+  await page.getByRole('button', { name: '返回题号' }).last().click();
+  await expect(page.locator('#question-index')).toBeFocused();
+  await page.setViewportSize({ width: 320, height: 800 });
+  await width(page);
+  await page.getByRole('button', { name: '失分题 2' }).click();
+  await expect(page.locator('.report')).toHaveCount(2);
+  await expect(page.locator('#analysis-1')).toHaveCount(0);
+  await download(page, 'chemistry');
+  const { execFileSync } = await import('node:child_process');
+  const extract = (file: string) =>
+    execFileSync('pdftotext', ['-enc', 'UTF-8', test.info().outputPath(file + '.pdf'), '-'], {
+      encoding: 'utf8',
+    }).replace(/\s/g, '');
+  const full = extract('chemistry');
+  const brief = extract('summary');
+  expect(full).toContain('个人成绩报告');
+  expect(full).toContain('加入合适的催化剂');
+  expect(full).toContain('漏选D');
+  expect(full).toContain('速率常数');
+  expect(full).toContain('0.80');
+  expect(brief).toContain('成绩');
+  expect(brief).not.toContain('催化剂');
+  for (const text of [brief, full]) {
+    expect(text).not.toContain('99.99');
+    expect(text).not.toContain('91.23');
+    expect(text).not.toContain('匿名成绩榜单');
+  }
+  await expect(page.locator('.rp-stage')).toHaveCount(0);
+  await page.getByRole('button', { name: '全部 3' }).click();
+  await expect(page.locator('.report')).toHaveCount(3);
+  await width(page);
+  await page.setViewportSize({ width: 1300, height: 900 });
+  await shot(page, 'report-detail');
+});
+test('long report retains each table row and the final feedback exactly once', async ({ page }) => {
+  await login(page, 'student');
+  const rows = Array.from({ length: 65 }, (_, i) => '测量点' + String(i + 1).padStart(3, '0'));
+  const grid =
+    '给定以下实验记录，请对照空白组分析。\n\n| 序号 | 温度 | 用时 |\n| --- | --- | --- |\n' +
+    rows.map((id, i) => '| ' + id + ' | ' + (20 + i) + ' | ' + (100 - i) + ' |').join('\n') +
+    '\n\n以上为全部实验记录。';
+  const reply = {
+    exam: { id: 'long', author: 'teacher', settings: { title: '实验数据与统计' } },
+    state: 'graded',
+    score: 16,
+    objective: 0,
+    written: 16,
+    max: 20,
+    rank: 1,
+    submitted: 1,
+    report: [
+      {
+        number: 1,
+        question: { kind: 'written', points: 20, text: grid },
+        points: 16,
+        comment: '实验结论正确，注意核对记录中的单位。',
+      },
+    ],
+  };
+  await page.route('**/api/exams/long/results', (r) => r.fulfill({ json: reply }));
+  await page.goto('/results/long');
+  await expect(page.locator('.report tbody tr')).toHaveCount(65);
+  await download(page, 'long', 3);
+  const { execFileSync } = await import('node:child_process');
+  const text = execFileSync('pdftotext', ['-enc', 'UTF-8', test.info().outputPath('long.pdf'), '-'], {
+    encoding: 'utf8',
+  }).replace(/\s/g, '');
+  for (const phrase of [...rows, '以上为全部实验记录', '实验结论正确'])
+    expect(text.split(phrase).length, phrase).toBe(2);
+  expect(text).toContain('第1题·续');
 });

@@ -1,0 +1,675 @@
+//! A bounded planner for long exam papers. Models describe page contents and
+//! suggest an ordered reading plan. Only the application can select PDF pages,
+//! validate outputs, retry a smaller batch, or commit a question.
+use super::*;
+use ai::{Analysis, AnalysisInput, DocumentModel, Pages};
+use domain::{Question, Questions};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use sqlx::types::Json as Data;
+use std::collections::{HashSet, VecDeque};
+
+pub struct Run<'a> {
+    service: &'a App,
+    exam: &'a str,
+    job: i64,
+}
+pub async fn status(c: &mut SqliteConnection, eid: &str) -> Result<Value> {
+    let progress:Option<Data<Value>>=sqlx::query_scalar(
+        "SELECT json_set(r.progress,'$.started',r.started,'$.updated',r.updated,'$.tries',coalesce(j.tries,0),
+         '$.due',coalesce(j.due,0),'$.saved',(SELECT count(*) FROM analysis_parts WHERE exam=r.exam AND part NOT LIKE 'split-%'))
+         FROM analysis_runs r LEFT JOIN jobs j ON j.seq=r.job
+         WHERE r.exam=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE target=r.exam AND seq<>r.job)")
+        .bind(eid).fetch_optional(&mut *c).await?;
+    if let Some(p) = progress {
+        return Ok(p.0);
+    }
+    let queue:Option<(i64,i64,i64)>=sqlx::query_as(
+        "SELECT tries,due,(SELECT count(*) FROM jobs WHERE seq<j.seq AND due<=?) FROM jobs j WHERE target=? AND target=exam")
+        .bind(now()).bind(eid).fetch_optional(c).await?;
+    Ok(queue
+        .map(|(tries, due, ahead)| json!({"stage":"queued","tries":tries,"due":due,"ahead":ahead}))
+        .unwrap_or(Value::Null))
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+struct Page {
+    page: usize,
+    summary: String,
+    #[serde(default)]
+    blank: bool,
+    #[serde(default)]
+    figures: usize,
+    #[serde(default)]
+    formulas: usize,
+}
+#[derive(Deserialize, Serialize, Debug, Clone)]
+struct Topic {
+    label: String,
+    paper: Vec<usize>,
+    #[serde(default)]
+    key: Vec<usize>,
+    #[serde(default)]
+    uncertain: bool,
+}
+fn generated<T: DeserializeOwned>(v: Value, warning: &str) -> Result<T> {
+    serde_json::from_value(v).map_err(|_| Error::unavailable(warning))
+}
+fn page_range(pages: &[usize]) -> String {
+    pages
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+fn chunks_allowed(e: &Error) -> bool {
+    ![
+        "认证",
+        "余额",
+        "限流",
+        "重定向",
+        "不支持",
+        "找不到模型",
+        "密钥",
+        "无法连接",
+        "域名",
+        "策略",
+    ]
+    .iter()
+    .any(|k| e.1.contains(k))
+}
+fn verify_index(mut result: Vec<Page>, first: usize, last: usize) -> Result<Vec<Page>> {
+    result.sort_by_key(|p| p.page);
+    if result.len() != last - first + 1
+        || result.iter().enumerate().any(|(i, p)| {
+            p.page != first + i
+                || p.summary.len() > 3000
+                || (!p.blank && p.summary.trim().is_empty())
+                || p.figures > 1000
+                || p.formulas > 5000
+        })
+    {
+        return Err(Error::unavailable("模型漏读页码或页码顺序有误"));
+    }
+    Ok(result)
+}
+fn planned(mut topics: Vec<Topic>, paper: &[Page], key: &[Page]) -> Result<Vec<Topic>> {
+    let mut labels = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut answers = HashSet::new();
+    if topics.is_empty() || topics.len() > 200 {
+        return Err(Error::unavailable("题号规划为空或超过 200 题"));
+    }
+    for t in &mut topics {
+        t.label = t.label.trim().to_string();
+        t.paper.sort_unstable();
+        t.paper.dedup();
+        t.key.sort_unstable();
+        t.key.dedup();
+        if t.label.is_empty()
+            || t.label.chars().count() > 120
+            || !labels.insert(t.label.clone())
+            || t.paper.is_empty()
+            || t.paper.iter().any(|p| !(1..=paper.len()).contains(p))
+            || t.key.iter().any(|p| !(1..=key.len()).contains(p))
+        {
+            return Err(Error::unavailable(
+                "题号重复、页码缺失或超出原卷范围，请在本卷提示中说明分组与页码",
+            ));
+        }
+        if t.key.is_empty() {
+            t.uncertain = true;
+        }
+        covered.extend(t.paper.iter().copied());
+        answers.extend(t.key.iter().copied());
+    }
+    for p in paper {
+        if !p.blank && !covered.contains(&p.page) {
+            return Err(Error::unavailable(&format!(
+                "规划遗漏试卷第 {} 页，请注明该页对应的题号",
+                p.page
+            )));
+        }
+    }
+    if key.iter().any(|p| !p.blank && !answers.contains(&p.page)) {
+        // Keep the plan usable but never silently publish incomplete matching.
+        topics[0].uncertain = true;
+    }
+    Ok(topics)
+}
+fn choose(pages: &Pages, which: &[usize]) -> Vec<Vec<u8>> {
+    which.iter().map(|p| pages[p - 1].clone()).collect()
+}
+fn unique_pages(group: &[Topic], answer: bool) -> Vec<usize> {
+    let mut pages = group
+        .iter()
+        .flat_map(|t| if answer { &t.key } else { &t.paper })
+        .copied()
+        .collect::<Vec<_>>();
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+fn label_pages(t: &[Topic]) -> String {
+    let paper = unique_pages(t, false);
+    let answer = unique_pages(t, true);
+    if answer.is_empty() {
+        format!("试卷第 {} 页", page_range(&paper))
+    } else {
+        format!(
+            "试卷第 {} 页，答案第 {} 页",
+            page_range(&paper),
+            page_range(&answer)
+        )
+    }
+}
+fn mark(q: &mut Question, msg: &str) {
+    if !q.notice.is_empty() {
+        q.notice.push(' ')
+    }
+    q.notice.push_str(msg);
+    q.uncertain = true;
+}
+
+impl<'a> Run<'a> {
+    pub async fn start(
+        s: &'a App,
+        e: &'a db::Exam,
+        seq: i64,
+        raw: &[u8],
+        answers: &[u8],
+        system: &str,
+    ) -> Result<Self> {
+        let mut tx = db::write(s).await?;
+        let profile: Option<String> =
+            sqlx::query_scalar("SELECT profile FROM tasks WHERE task='analyze'")
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut hash = Sha256::new();
+        for part in [
+            b"agent-v1".as_slice(),
+            raw,
+            answers,
+            system.as_bytes(),
+            prompts::FORMAT.as_bytes(),
+            e.settings.scoring.as_bytes(),
+            e.settings.parse_note.as_bytes(),
+            profile.as_deref().unwrap_or_default().as_bytes(),
+        ] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        let digest = format!("{:x}", hash.finalize());
+        sqlx::query("DELETE FROM analysis_runs WHERE exam=? AND fingerprint<>?")
+            .bind(&e.id)
+            .bind(&digest)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress) VALUES(?,?,?,?,?,'{}')
+         ON CONFLICT(exam) DO UPDATE SET started=CASE WHEN job<>excluded.job THEN excluded.started ELSE started END,job=excluded.job,updated=excluded.updated")
+          .bind(&e.id).bind(digest).bind(seq).bind(now()).bind(now()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Self {
+            service: s,
+            exam: &e.id,
+            job: seq,
+        })
+    }
+    pub async fn progress(
+        &self,
+        stage: &str,
+        detail: &str,
+        done: usize,
+        total: usize,
+    ) -> Result<()> {
+        let value = json!({"stage":stage,"detail":detail,"done":done,"total":total});
+        sqlx::query("UPDATE analysis_runs SET progress=?, updated=? WHERE exam=? AND job=?")
+            .bind(Data(value))
+            .bind(now())
+            .bind(self.exam)
+            .bind(self.job)
+            .execute(&self.service.db)
+            .await?;
+        Ok(())
+    }
+    async fn load<T: DeserializeOwned + Send + Unpin>(&self, id: &str) -> Result<Option<T>> {
+        let v: Option<Data<Value>> =
+            sqlx::query_scalar("SELECT value FROM analysis_parts WHERE exam=? AND part=?")
+                .bind(self.exam)
+                .bind(id)
+                .fetch_optional(&self.service.db)
+                .await?;
+        Ok(v.and_then(|d| serde_json::from_value(d.0).ok()))
+    }
+    async fn save(&self, id: &str, value: &impl Serialize) -> Result<()> {
+        let mut tx = db::write(self.service).await?;
+        sqlx::query("INSERT OR REPLACE INTO analysis_parts(exam,part,value) VALUES(?,?,?)")
+            .bind(self.exam)
+            .bind(id)
+            .bind(Data(json!(value)))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE jobs SET tries=0,due=0 WHERE seq=?")
+            .bind(self.job)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn process(
+        &self,
+        model: &dyn Analysis,
+        input: AnalysisInput<'_>,
+    ) -> Result<Questions> {
+        let total = input.paper.len() + input.key.len();
+        let bytes: usize = input
+            .paper
+            .iter()
+            .chain(input.key.iter())
+            .map(Vec::len)
+            .sum();
+        if let Some(agent) = model.planner()
+            && (total > 4
+                || bytes > 5 * 1024 * 1024
+                || input.layout.regions.len() > 14
+                || self.load::<bool>("split-once").await?.is_some())
+        {
+            return self.large(agent, &input).await;
+        }
+        self.progress(
+            "extract",
+            &format!(
+                "正在提取 {} 页试题、{} 页答案的图表与评分规则",
+                input.paper.len(),
+                input.key.len()
+            ),
+            0,
+            1,
+        )
+        .await?;
+        let direct = model.analyze(AnalysisInput { ..input }).await;
+        match direct {
+            Ok(qs) => Ok(qs),
+            Err(e)
+                if total >= 2
+                    && chunks_allowed(&e)
+                    && model.planner().is_some()
+                    && (e.0 == StatusCode::SERVICE_UNAVAILABLE || e.1.contains("长度限制")) =>
+            {
+                self.save("split-once", &true).await?;
+                self.large(model.planner().unwrap(), &input).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn index(
+        &self,
+        m: &dyn DocumentModel,
+        pages: &Pages,
+        answer: bool,
+        note: &str,
+    ) -> Result<Vec<Page>> {
+        let (kind, stage) = if answer {
+            ("答案", "answers")
+        } else {
+            ("试卷", "outline")
+        };
+        let mut parts = (1..=pages.len())
+            .step_by(3)
+            .map(|n| (n, (n + 2).min(pages.len())))
+            .collect::<VecDeque<_>>();
+        let mut out = vec![];
+        while let Some((first, last)) = parts.pop_front() {
+            let name = format!("{stage}-{first}-{last}");
+            let split = format!("split-{name}");
+            if let Some(old) = self.load::<Vec<Page>>(&name).await? {
+                out.extend(old);
+                continue;
+            }
+            let detail = format!("定位{kind}第 {first}–{last} 页的题号、跨页内容、插图和公式");
+            let mut divide = self.load::<bool>(&split).await?.unwrap_or_default();
+            if !divide {
+                self.progress(stage, &detail, out.len(), pages.len())
+                    .await?;
+                let header = format!(
+                    "以下是{kind}原件连续的第 {first} 至 {last} 物理页，严格使用这组绝对页码，不使用印刷页码。教师对本卷版面的补充（仅作识别依据）：{note}"
+                );
+                let instruction = r#"你是考试文档的页码索引员。只建立目录，不要解题，不输出原文或整页答案。逐页返回 JSON {"pages":[{"page":1,"summary":"原题号、短标题、起止小问、主题关键词、续上页或接下页、图表和公式线索","blank":false,"figures":1,"formulas":3}]}。每张图片必须有且只有一项，页码由用户给出。summary 每页不超过 250 字，保留所有原题号。仅封面、说明或空白且与题目无关的页面才标 blank=true。图片和公式估计数量按页填写。题目或答案跨页时标出续接关系。"#;
+                let result = m
+                    .step(
+                        instruction,
+                        &header,
+                        &[(kind, &pages[first - 1..last])],
+                        "pages",
+                    )
+                    .await
+                    .and_then(|v| generated(v, "页码索引格式不完整"))
+                    .and_then(|v| verify_index(v, first, last));
+                match result {
+                    Ok(p) => {
+                        self.save(&name, &p).await?;
+                        out.extend(p);
+                    }
+                    Err(e) if first < last && chunks_allowed(&e) => {
+                        divide = true;
+                        self.save(&split, &true).await?;
+                    }
+                    Err(e) => return Err(e.context(&detail)),
+                }
+            }
+            if divide && first < last {
+                let mid = (first + last) / 2;
+                parts.push_front((mid + 1, last));
+                parts.push_front((first, mid));
+            }
+        }
+        verify_index(out, 1, pages.len())
+    }
+    async fn plan(
+        &self,
+        m: &dyn DocumentModel,
+        input: &AnalysisInput<'_>,
+        paper: &[Page],
+        key: &[Page],
+    ) -> Result<Vec<Topic>> {
+        if let Some(old) = self.load::<Vec<Topic>>("plan").await? {
+            return planned(old, paper, key);
+        }
+        self.progress("match", "核对题号顺序，匹配每题所在的试卷和答案页", 0, 1)
+            .await?;
+        let rule = r#"根据两份目录规划试题提取。只输出 JSON {"items":[{"label":"第1题，简短主题","paper":[1,2],"key":[1,2,3],"uncertain":false}]}。每项是一道可以独立评分的试题，label 唯一且保留原题号，严格按原卷顺序。每道单选、多选、判断题独立成项。主观题按教师分值的独立计分单位分组，默认同一大题的主观小问放在同一项。共享材料页放进所有使用者的 paper。两种页码各自从 1 开始，用数组列出实际涉及的所有物理页，包括跨页续文。覆盖每张非空试题页、对应解答及必要说明页。仅关联相关页面，避免将整本答案关联到每题。答案无法对应时 key 为空数组，标记 uncertain，不得补造题目或答案。"#;
+        let args =
+            json!({"paper":paper,"key":key,"teacher_note":input.note,"scoring":input.scoring});
+        let mut brief = args.to_string();
+        let mut correcting = false;
+        let topics = loop {
+            let data = m
+                .step(rule, &brief, &[], "items")
+                .await
+                .map_err(|e| e.context("题号与答案匹配"))?;
+            let result =
+                generated(data, "题号与页码规划格式有误").and_then(|t| planned(t, paper, key));
+            match result {
+                Ok(topics) => break topics,
+                Err(e) if !correcting => {
+                    // Only feed our local validation message back, never the upstream response.
+                    self.progress("match", "核对遗漏和重复的题号，重新匹配相关页面", 0, 1)
+                        .await?;
+                    brief = json!({"sources":args, "validation_error":e.1, "instruction":"重新核对目录，修正上次的错误，输出完整的题号和物理页码清单。"}).to_string();
+                    correcting = true;
+                }
+                Err(e) => return Err(e.context("题号与答案匹配")),
+            }
+        };
+        self.save("plan", &topics).await?;
+        Ok(topics)
+    }
+}
+struct Extract<'a> {
+    agent: &'a dyn DocumentModel,
+    input: &'a AnalysisInput<'a>,
+    topics: &'a [Topic],
+}
+impl Run<'_> {
+    // Long solutions are reduced one page at a time before the final matching
+    // turn. Never ask a model to read the full answer book for an individual item.
+    async fn transcribe(
+        &self,
+        x: &Extract<'_>,
+        start: usize,
+        pages: &[usize],
+        answer: bool,
+    ) -> Result<Vec<Value>> {
+        let source = if answer { x.input.key } else { x.input.paper };
+        let book = if answer { "答案" } else { "试卷" };
+        let mut parts = Vec::new();
+        for &n in pages {
+            let id = format!("page-{start}-{book}-{n}");
+            if let Some(v) = self.load::<Value>(&id).await? {
+                parts.push(v);
+                continue;
+            }
+            let detail = format!(
+                "第 {} 题内容较长，单独摘取{book}第 {n} 页的公式、图表及续文",
+                start + 1
+            );
+            self.progress("extract", &detail, start, x.topics.len())
+                .await?;
+            let system = r#"只提取指定题目在这张原页上的片段。返回 {"fragment":"该题在此页的原文、题号、表格、公式、数值与必要图片位置"}，不要回答问题或猜测缺失内容。数学公式保留 LaTeX，化学反应式保留原条件和符号，表格按 Markdown 原样转写。试题的每处图片、结构式、复杂公式标明原页号和相对整页 0–1000 的 [左,上,右,下] 坐标，便于后续截取。答案页只提取该题的参考答案、关键推导和逐步赋分，禁止把答案当作试题图片。JSON 内的 LaTeX 反斜杠必须双写。"#;
+            let args = json!({"book":book,"page":n,"target":x.topics[start],"note":x.input.note});
+            let v = x
+                .agent
+                .step(
+                    system,
+                    &args.to_string(),
+                    &[(book, &source[n - 1..n])],
+                    "fragment",
+                )
+                .await
+                .map_err(|e| e.context(&detail))?;
+            let text = v
+                .as_str()
+                .filter(|t| !t.trim().is_empty() && t.len() <= 30000)
+                .ok_or_else(|| Error::unavailable("跨页片段未能完整转写").context(&detail))?;
+            let value = json!({"page":n,"fragment":text});
+            self.save(&id, &value).await?;
+            parts.push(value);
+        }
+        Ok(parts)
+    }
+    async fn extract(
+        &self,
+        x: &Extract<'_>,
+        start: usize,
+        end: usize,
+        reduce: bool,
+    ) -> Result<Questions> {
+        let topics = &x.topics[start..end];
+        let p = unique_pages(topics, false);
+        let k = unique_pages(topics, true);
+        let mut paper_notes = vec![];
+        let mut answer_notes = vec![];
+        let paper = if p.len() > 3 || (reduce && p.len() > 1) {
+            paper_notes = self.transcribe(x, start, &p, false).await?;
+            vec![]
+        } else {
+            choose(x.input.paper, &p)
+        };
+        let key = if k.len() > 3 || (!k.is_empty() && reduce) || p.len() + k.len() > 5 {
+            answer_notes = self.transcribe(x, start, &k, true).await?;
+            vec![]
+        } else {
+            choose(x.input.key, &k)
+        };
+        let system = format!(
+            "{}\n{}\n本次只负责指定题目。按 targets 中的顺序提取，恰好返回 {} 道独立题目。只读目标，忽略其他题目。paper_pages、answer_pages 均为各自 PDF 的物理页码，图片按页码列表排序，返回 page、figures.page 必须使用试卷的绝对物理页码。若提供 fragments，则这些是原页已摘取的转录片段，按其绝对页码拼合。不得使用答案页裁图。跨页、表格、公式、结构式必须原位保留。数学公式写为 $...$ 或 $...$，化学式、反应式优先用 mhchem。复杂公式和结构式另附原图，原公式图注以“原公式”开头。若材料不足，标 uncertain 并在 notice 中说明，切勿把缺失内容编进题目。",
+            x.input.system,
+            prompts::FORMAT,
+            topics.len()
+        );
+        let hints = x
+            .input
+            .layout
+            .regions
+            .iter()
+            .filter(|r| p.contains(&(r.page as usize)))
+            .collect::<Vec<_>>();
+        let data = json!({"targets":topics,"scoring_markdown":x.input.scoring,"teacher_note":x.input.note,"paper_pages":p,"answer_pages":k,
+          "paper_fragments":paper_notes,"answer_fragments":answer_notes,"layout_hints":hints});
+        let mut pics = vec![];
+        let plabel = format!("试卷原页 {}，依次为", page_range(&p));
+        let klabel = format!("答案原页 {}，禁止取图，依次为", page_range(&k));
+        if !paper.is_empty() {
+            pics.push((plabel.as_str(), paper.as_slice()))
+        }
+        if !key.is_empty() {
+            pics.push((klabel.as_str(), key.as_slice()))
+        }
+        let raw = x
+            .agent
+            .step(&system, &data.to_string(), &pics, "questions")
+            .await?;
+        let mut qs = ai::parse_questions(raw)?;
+        if qs.len() != topics.len() {
+            return Err(Error::unavailable(&format!(
+                "需要提取 {} 题，实际返回 {} 题，请核对原卷题号和小问划分",
+                topics.len(),
+                qs.len()
+            )));
+        }
+        for (q, t) in qs.iter_mut().zip(topics) {
+            if q.page.is_none_or(|n| !t.paper.contains(&(n as usize))) {
+                q.page = Some(t.paper[0] as u32);
+                if t.paper.len() > 1 {
+                    mark(q, "题干跨页，请核对起始页。")
+                }
+            }
+            if t.uncertain || t.key.is_empty() {
+                mark(q, "题号或部分答案页未完整匹配，请核对参考答案和分值。");
+            }
+            for f in &mut q.figures {
+                if !t.paper.contains(&(f.page as usize)) {
+                    f.page = q.page.unwrap_or(t.paper[0] as u32);
+                    f.rect = figures::WHOLE;
+                }
+            }
+        }
+        // Check structure before checkpointing. The final cropper still verifies
+        // every rectangle and replaces these temporary validation-only IDs.
+        let mut test = qs.clone();
+        layout::reconcile(&mut test, &layout::Layout::default(), x.input.paper.len())?;
+        for q in &mut test {
+            for f in &mut q.figures {
+                f.id = "0".repeat(32);
+            }
+        }
+        domain::validate_questions(&test)?;
+        Ok(qs)
+    }
+    async fn large(&self, m: &dyn DocumentModel, input: &AnalysisInput<'_>) -> Result<Questions> {
+        let paper = self.index(m, input.paper, false, input.note).await?;
+        let key = self.index(m, input.key, true, input.note).await?;
+        let topics = self.plan(m, input, &paper, &key).await?;
+        let x = Extract {
+            agent: m,
+            input,
+            topics: &topics,
+        };
+        let mut parts = VecDeque::new();
+        let mut i = 0;
+        while i < topics.len() {
+            let mut end = i + 1;
+            let info = &paper[topics[i].paper[0] - 1];
+            if topics[i].paper.len() == 1 && info.figures <= 3 && info.formulas <= 5 {
+                while end < topics.len()
+                    && end - i < 3
+                    && topics[end].paper == topics[i].paper
+                    && unique_pages(&topics[i..=end], true).len() <= 3
+                {
+                    end += 1;
+                }
+            }
+            parts.push_back((i, end));
+            i = end;
+        }
+        let mut out = vec![];
+        while let Some((start, end)) = parts.pop_front() {
+            let part = format!("items-{start}-{end}");
+            let split = format!("split-{part}");
+            if let Some(old) = self.load::<Questions>(&part).await? {
+                out.extend(old);
+                continue;
+            }
+            let reduced = self.load::<bool>(&split).await?.unwrap_or(false);
+            let group = &topics[start..end];
+            let detail = format!(
+                "提取第 {}–{} 题的图文与评分标准（{}）",
+                start + 1,
+                end,
+                label_pages(group)
+            );
+            if !reduced || group.len() == 1 {
+                self.progress("extract", &detail, start, topics.len())
+                    .await?;
+                match self.extract(&x, start, end, reduced).await {
+                    Ok(qs) => {
+                        self.save(&part, &qs).await?;
+                        out.extend(qs);
+                        continue;
+                    }
+                    Err(e)
+                        if !reduced
+                            && chunks_allowed(&e)
+                            && (group.len() > 1
+                                || !group[0].key.is_empty()
+                                || group[0].paper.len() > 1) =>
+                    {
+                        self.save(&split, &true).await?;
+                        if group.len() == 1 {
+                            parts.push_front((start, end));
+                            continue;
+                        }
+                    }
+                    Err(e) => return Err(e.context(&detail)),
+                }
+            }
+            let mid = (start + end) / 2;
+            parts.push_front((mid, end));
+            parts.push_front((start, mid));
+        }
+        audit(&mut out, &topics, &paper);
+        Ok(out)
+    }
+}
+
+fn audit(qs: &mut [Question], topics: &[Topic], paper: &[Page]) {
+    // Make a missed diagram or formula actionable without inventing content.
+    // Only the question document is eligible for a fallback illustration.
+    for p in paper
+        .iter()
+        .filter(|p| !p.blank && (p.figures > 0 || p.formulas > 0))
+    {
+        let mut which = None;
+        let mut math = false;
+        let mut art = false;
+        for (i, (t, q)) in topics.iter().zip(qs.iter()).enumerate() {
+            if !t.paper.contains(&p.page) {
+                continue;
+            }
+            which.get_or_insert(i);
+            art |= q.figures.iter().any(|f| f.page as usize == p.page);
+            math |= std::iter::once(&q.text).chain(&q.options).any(|s| {
+                s.contains('$')
+                    || s.contains("\\(")
+                    || s.contains("\\[")
+                    || s.contains("<sup>")
+                    || s.contains("<sub>")
+            });
+        }
+        if let Some(i) = which
+            && ((p.figures > 0 && !art) || (p.formulas > 0 && !math && !art))
+        {
+            let q = &mut qs[i];
+            if q.figures.len() < figures::MAX_PER_QUESTION {
+                q.figures.push(figures::Figure {
+                    id: String::new(),
+                    page: p.page as u32,
+                    rect: figures::WHOLE,
+                    alt: format!("原页 {} · 图表与公式", p.page),
+                });
+                q.text
+                    .push_str(&format!("\n\n{}", figures::marker(q.figures.len())));
+            }
+            mark(
+                q,
+                &format!("第 {} 页的图表或公式可能遗漏，请对照原卷核对。", p.page),
+            );
+        }
+    }
+    let mut found = HashSet::new();
+    for q in qs {
+        if !found.insert(q.text.trim().to_string()) {
+            mark(q, "该题与前面的题干相同，请核对是否重复提取。")
+        }
+    }
+}

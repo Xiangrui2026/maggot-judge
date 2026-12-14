@@ -115,6 +115,16 @@ export class Manage implements OnDestroy {
   fix = false;
   shareUrl = location.origin + '/exam/' + this.id;
   action: '' | 'publish' | 'remove' | 'withdraw' | 'import' | 'duplicate' = '';
+  phases = {
+    queued: '等待解析',
+    render: '读取原始材料',
+    outline: '建立试卷索引',
+    answers: '定位参考答案',
+    match: '匹配题号和答案',
+    extract: '提取题目、图表与公式',
+    validate: '核对试题',
+    score: '试算总分',
+  };
   get url() {
     return '/exams/' + this.id;
   }
@@ -196,6 +206,8 @@ export class Manage implements OnDestroy {
         this.timer = window.setTimeout(() => this.load(), e.state === 'analyzing' ? 3600 : 12000);
     } catch (e) {
       this.error = this.api.message(e);
+      if (!this.gone && this.exam?.state === 'analyzing')
+        this.timer = window.setTimeout(() => this.load(), 6000);
     } finally {
       this.loading = false;
     }

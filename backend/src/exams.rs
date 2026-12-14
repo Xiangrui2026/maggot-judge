@@ -86,6 +86,9 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     let mut out = e.summary();
     out["settings"] = json!(e.settings);
     out["promptRevision"] = json!(e.prompt_revision);
+    if matches!(e.state.as_str(), "analyzing" | "failed") {
+        out["analysis"] = agent::status(&mut c, &id).await?;
+    }
     out["pageCount"] = json!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_pages WHERE exam=?")
             .bind(&id)

@@ -97,8 +97,9 @@
   <div class="row between page-head wrap">
     <div>
       <div class="row">
-        <span class="badge" [attr.data-status]="stage[e.state]">{{ stage[e.state] }}</span
-        ><span class="muted">{{ e.author }} · {{ stamp(e.created, true) }} 创建</span>
+        <span class="badge" [attr.data-status]="stage[e.state]">{{ stage[e.state] }}</span><span class="muted"
+          >{{ e.author }} · {{ stamp(e.created, true) }} 创建</span
+        >
       </div>
       <h1>{{ e.settings.title }}</h1>
     </div>
@@ -387,8 +388,7 @@
         >
         @for (row of batch; track row) {
           <div class="batch-row">
-            <span>{{ row.file.name }}</span
-            ><input
+            <span>{{ row.file.name }}</span><input
               nz-input
               placeholder="用户名或已验证邮箱"
               [(ngModel)]="row.handle"
@@ -498,7 +498,7 @@
         [readonly]="live"
         rows="4"
         maxlength="4000"
-        placeholder="例如，第 3、4 题共用上页的装置图。第 6 题有两行表头。第 8 题含三个小问，合为一道主观题。"
+        placeholder="例如，第 3、4 题共用上页的装置图。第 6 题有两行表头。第 8 题三个小问合为一题，答案见第 10–12 页。"
       ></textarea>
     </label>
     <div class="row between">

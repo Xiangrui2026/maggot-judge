@@ -1,3 +1,4 @@
+import { addTextLayer } from './report-text';
 import { PDFDocument, PageSizes } from 'pdf-lib';
 import html2canvas from 'html2canvas-pro';
 import { fragment, picture } from './format';
@@ -85,6 +86,7 @@ function intro(s: Score, name: string) {
 }
 function question(q: Report, exam: string) {
   const node = el('article', 'rp-question');
+  node.dataset['question'] = String(q.number);
   node.append(
     section(
       'rp-heading',
@@ -161,7 +163,9 @@ function boundaries(node: HTMLElement) {
     if (box.height > 0 && box.height < pageHeight - 6)
       spans.push({ a: box.top - y - 1, b: box.bottom - y + 1 });
   }
-  for (const b of node.querySelectorAll('tr,img,.katex,.rp-heading,.rp-answers,.rp-choice,.rp-hero,.rp-part'))
+  for (const b of node.querySelectorAll(
+    'tr,img,.katex,.rp-heading,.rp-answers,.rp-choice,.rp-hero,.rp-part,.rp-feedback'
+  ))
     add(b.getBoundingClientRect());
   const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
@@ -206,6 +210,16 @@ function pages(stage: HTMLElement, items: HTMLElement[], title: string) {
     const cut = boundaries(item);
     let offset = 0;
     while (offset < h) {
+      if (offset > 0) {
+        const label = item.dataset['question'];
+        const continuation = el(
+          'div',
+          'rp-continuation',
+          label ? '第 ' + label + ' 题 · 续' : '分数折算 · 续'
+        );
+        current.append(continuation);
+        used += Math.ceil(continuation.getBoundingClientRect().height) + 22;
+      }
       const limit = Math.min(h, offset + pageHeight - used);
       const end = limit === h ? h : cut(offset, limit);
       const viewport = el('div', 'rp-slice');
@@ -293,6 +307,7 @@ export async function exportReport(s: Score, username: string, progress: (v: str
       const image = await file.embedJpg(await blob.arrayBuffer());
       const page = file.addPage([w, h]);
       page.drawImage(image, { x: 0, y: 0, width: w, height: h });
+      addTextLayer(page, leaf);
       leaf.remove();
     }
     const bytes = await file.save();

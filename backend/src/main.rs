@@ -1,3 +1,4 @@
+mod agent;
 mod ai;
 mod attempts;
 mod auth;
@@ -10,6 +11,7 @@ mod fixture;
 mod layout;
 mod papers;
 mod prompts;
+mod stream;
 mod vault;
 mod worker;
 

@@ -48,13 +48,19 @@
         !s.report ? '逐题分析将在考试截止后显示，当前可下载成绩摘要。' : ''
       }}
     </p>
+    @if (s.board && s.report) {
+      <p>
+        <button type="button" class="textbtn" (click)="jump('anonymous-board')">
+          <mj-i n="trophy" [size]="15" /> 查看匿名榜单
+        </button>
+      </p>
+    }
     @if (s.calculation; as calc) {
       <section class="panel stack">
         <h2>分数折算 · 原始分 {{ s.raw }} → {{ calc.score }} 分</h2>
         @for (part of calc.parts; track $index) {
           <div class="row between">
-            <span>{{ part.label }}</span
-            ><b>{{ part.points }} 分</b>
+            <span>{{ part.label }}</span><b>{{ part.points }} 分</b>
           </div>
         }
         <mj-view class="note" [value]="calc.explanation" />
@@ -62,9 +68,50 @@
     }
     @if (s.report; as report) {
       <section class="panel stack">
-        <h2>逐题分析报告</h2>
-        @for (row of report; track row.number) {
-          <article class="report">
+        <div class="report-nav" id="question-index" tabindex="-1">
+          <div class="row between wrap">
+            <h2>逐题分析报告</h2>
+            <div class="review-toggle" role="group" aria-label="筛选题目">
+              <button type="button" [attr.aria-pressed]="!missedOnly" (click)="missedOnly = false">
+                全部 {{ report.length }}
+              </button>
+              <button
+                type="button"
+                [attr.aria-pressed]="missedOnly"
+                [disabled]="!missed.length"
+                (click)="missedOnly = true"
+              >
+                失分题 {{ missed.length }}
+              </button>
+            </div>
+          </div>
+          <div class="report-index" aria-label="跳到题目">
+            @for (item of missedOnly ? missed : report; track item.number) {
+              <button
+                type="button"
+                (click)="jump('analysis-' + item.number)"
+                [class.lost]="item.points < item.question.points"
+                [attr.aria-label]="
+                  '跳到第 ' + item.number + ' 题，得分 ' + item.points + '，满分 ' + item.question.points
+                "
+                [attr.title]="
+                  '第 ' + item.number + ' 题 · ' + item.points + ' / ' + item.question.points + ' 分'
+                "
+              >
+                {{ item.number }}
+              </button>
+            }
+          </div>
+          <div class="muted small">
+            {{
+              missedOnly
+                ? '仅显示未得满分的题目。下载的报告仍含全部题目。'
+                : '点击题号可跳转，橙色标记未得满分的题目。'
+            }}
+          </div>
+        </div>
+        @for (row of missedOnly ? missed : report; track row.number) {
+          <article class="report" [id]="'analysis-' + row.number" tabindex="-1">
             <div class="row between wrap">
               <b>第 {{ row.number }} 题 · {{ kinds[row.question.kind] }}</b
               ><span
@@ -81,9 +128,16 @@
             />
             @if (row.correct) {
               @for (opt of row.question.options; track $index; let j = $index) {
-                <div class="report-option">
-                  <b>{{ letter(j) }}.</b
-                  ><mj-view [value]="opt" [figures]="row.question.figures" [exam]="s.exam.id" />
+                <div
+                  class="report-option"
+                  [class.correct]="row.correct.includes(letter(j))"
+                  [class.wrong]="row.answer.includes(letter(j)) && !row.correct.includes(letter(j))"
+                >
+                  <b>{{ letter(j) }}</b><mj-view
+                    [value]="opt"
+                    [figures]="row.question.figures"
+                    [exam]="s.exam.id"
+                  />
                 </div>
               }
               <p class="hint">
@@ -91,13 +145,18 @@
                 <b>{{ row.correct.join('、') }}</b>
               </p>
             }
-            <mj-view class="note feedback" [value]="row.comment || '暂无分析'" />
+            <div class="note feedback"><b>解题分析</b><mj-view [value]="row.comment || '暂无分析'" /></div>
+            <div class="row end">
+              <button type="button" class="textbtn back-to-index" (click)="jump('question-index')">
+                返回题号
+              </button>
+            </div>
           </article>
         }
       </section>
     }
     @if (s.board) {
-      <section class="panel stack result-board">
+      <section class="panel stack result-board" id="anonymous-board" tabindex="-1">
         <h2><mj-i n="trophy" /> 匿名成绩榜单</h2>
         <nz-table #table [nzData]="s.board" [nzHideOnSinglePage]="true" nzSize="middle"
           ><thead>

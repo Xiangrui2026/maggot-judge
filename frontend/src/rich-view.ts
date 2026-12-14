@@ -88,11 +88,11 @@ export class RichView implements OnChanges {
         host.classList.add('missing');
         host.append('图片加载失败，请查看试题原卷。');
       };
-      if (f.alt.startsWith('原表')) {
+      if (/^原(?:表|公式)/.test(f.alt)) {
         const details = document.createElement('details');
         details.className = 'original-table';
         const summary = document.createElement('summary');
-        summary.textContent = '查看原表图片';
+        summary.textContent = f.alt.startsWith('原表') ? '查看原表图片' : '查看原公式图片';
         details.append(summary, host);
         item.replaceWith(details);
       } else item.replaceWith(host);

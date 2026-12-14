@@ -23,6 +23,20 @@ pub fn illustrated() -> Vec<u8> {
         250 350 m 250 430 l S 76 390 m 417 390 l S"#,
     )
 }
+#[cfg(test)]
+pub fn bitmap(scan: bool) -> Vec<u8> {
+    let prefix = if scan {
+        ""
+    } else {
+        "BT /F1 16 Tf 40 710 Td (1. Find the two colors shown below.) Tj ET"
+    };
+    let pixels = (0..16)
+        .map(|_| "214E9C".repeat(8) + &"D55128".repeat(8))
+        .collect::<String>();
+    document(&format!(
+        "{prefix}\nq 240 0 0 120 112 478 cm BI /W 16 /H 16 /CS /RGB /BPC 8 /F /AHx ID\n{pixels}>\nEI Q"
+    ))
+}
 fn document(stream: &str) -> Vec<u8> {
     let objects=[
   "<< /Type /Catalog /Pages 2 0 R >>".into(),
