@@ -385,7 +385,7 @@
             @for (a of attemptTable.data; track a.id) {
               <tr>
                 <td>{{ a.name }}</td>
-                <td>{{ a.imported ? '扫描卷' : '在线' }}</td>
+                <td>{{ a.imported ? '扫描卷' : a.paperAnswers ? '整卷 PDF' : '在线' }}</td>
                 <td>{{ a.submitted ? stamp(a.submitted) : '—' }}</td>
                 <td>
                   @if (a.grading?.stage === 'queued') {
@@ -478,7 +478,9 @@
     <ng-container *nzModalContent
       ><div class="stack">
         <p>
-          每人一份 PDF，依题号排序并合并扫描页。文件名用 IAM 用户名或已验证邮箱，例如 zhangsan.pdf 或
+          每人一份
+          PDF，合并所有扫描页，包含客观题与主观题。系统只从学生答卷识别客观题，请保留原题号和小问号，标清最终选择。文件名用
+          IAM 用户名或已验证邮箱，例如 zhangsan.pdf 或
           student&#64;example.org.pdf。不要加班级、学号或“答题纸”等后缀。上传前可以在表格更正账号。重名文件请改名后再添加，重复账号及已有答卷不会覆盖。
         </p>
         <nz-upload

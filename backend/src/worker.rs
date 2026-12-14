@@ -342,11 +342,13 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
     let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
     let run = grading::Run::start(&s.db, &j.exam, &j.target, j.seq, &qs, &sheet).await?;
     run.progress("prepare", "校验答卷和评分规则", 0, 1).await?;
+    let read_paper = a.reads_paper();
     let mut answers = a.answers.0;
     let written = qs.iter().filter(|q| q.written()).count();
     // Cache recognition separately so grading retries cannot change the scan.
-    if a.imported && a.objective.is_none() {
+    if read_paper && a.objective.is_none() {
         let mut warning = None;
+        let mut record = None;
         answers = if written == qs.len() {
             Answers::new()
         } else {
@@ -356,6 +358,7 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
                 .await
                 .map_err(|e| e.context("识别客观题"))?;
             warning = scan.warning;
+            record = Some(Data(scan.record));
             scan.answers
         };
         check(
@@ -363,7 +366,7 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
             "答题卡识别不完整，请核对后重试或手工登分",
         )?;
         let score = objective(&qs, &answers)?;
-        sqlx::query("UPDATE attempts SET scan_warning=?,answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(warning).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
+        sqlx::query("UPDATE attempts SET scan_warning=?,scan_record=?,answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(warning).bind(record).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
     }
     let mut grading_warning = a.grading_warning;
     let marks = if let Some(marks) = a.proposed {

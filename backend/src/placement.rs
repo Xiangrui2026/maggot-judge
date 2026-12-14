@@ -290,6 +290,9 @@ fn location<'a>(all: &'a [Slot], c: &Candidate) -> Option<(&'a Slot, usize)> {
         || prefix.matches("\\[").count() != prefix.matches("\\]").count()
         || s.content.contains('|')
         || s.content.contains('<')
+        || prefix
+            .rsplit_once('【')
+            .is_some_and(|(_, tail)| !tail.contains('】') && s.content[offset..].contains('】'))
     {
         return None;
     }
@@ -442,6 +445,20 @@ fn relevant(qs: &[Question], prior: &[Slot], page: u32) -> BTreeSet<usize> {
     for s in prior {
         if s.prior.as_ref().is_some_and(|f| f.page == page) {
             ids.insert(s.question);
+        }
+    }
+    // A nested choice can begin on the same page as its parent while the
+    // written part continues on the next page. Keep material slots available
+    // throughout the original group, never other unrelated questions.
+    let linked = ids
+        .iter()
+        .map(|&i| &qs[i - 1])
+        .filter(|q| !q.written() && !q.source_no.is_empty())
+        .map(|q| q.source_no.as_str())
+        .collect::<BTreeSet<_>>();
+    for (i, q) in qs.iter().enumerate().filter(|(_, q)| q.written()) {
+        if origins::labels(q).any(|label| linked.contains(label)) {
+            ids.insert(i + 1);
         }
     }
     ids

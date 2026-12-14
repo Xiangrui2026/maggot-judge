@@ -28,13 +28,20 @@ impl ai::DocumentModel for Simulated {
         }
         match field {
             "observations" => {
+                assert!(data["questions"].as_array().unwrap().iter().all(|q| {
+                    q.get("title").is_none()
+                        && q.get("question").is_none()
+                        && q.get("options").is_none()
+                }));
                 let count = self.reads.fetch_add(1, SeqCst);
                 if count == 0 {
                     return Err(Error::batch("上游模型网关超时（HTTP 504）"));
                 }
                 match groups[0].1[0][0] {
-                    1 => Ok(json!([{"number":1,"answer":["A"]},{"number":2,"answer":["A","C"]}])),
-                    4 => Ok(json!([{"number":2,"answer":["B"]}])),
+                    1 => Ok(
+                        json!([{"number":1,"page":1,"answer":["A"]},{"number":2,"page":1,"answer":["A","C"]}]),
+                    ),
+                    4 => Ok(json!([{"number":2,"page":4,"answer":["B"]}])),
                     _ => Ok(json!([])),
                 }
             }
@@ -121,6 +128,8 @@ async fn recover_scan_and_marks_and_expose_only_progress() {
         .await
         .unwrap();
     let result = run.scan(&model, &qs, &pages).await.unwrap();
+    assert_eq!(result.record["2"]["state"], "conflict");
+    assert_eq!(result.record["2"]["pages"], json!([1, 4]));
     assert_eq!(result.answers[&1], ["A"]);
     assert!(result.answers[&2].is_empty() && result.warning.unwrap().contains('2'));
     assert_eq!(model.reads.load(SeqCst), 5);

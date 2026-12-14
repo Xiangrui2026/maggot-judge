@@ -5,7 +5,7 @@ import { RouterLink } from '@angular/router';
 import { NzInputModule } from 'ng-zorro-antd/input';
 import { NzPaginationModule } from 'ng-zorro-antd/pagination';
 import { NzEmptyModule } from 'ng-zorro-antd/empty';
-import { Api, BankEntry, Icon } from './ui';
+import { Api, BankEntry, Icon, letter } from './ui';
 @Component({
   selector: 'mj-bank',
   imports: [FormsModule, RouterLink, NzInputModule, NzPaginationModule, NzEmptyModule, Icon, RichView],
@@ -33,6 +33,25 @@ import { Api, BankEntry, Icon } from './ui';
             ><span class="muted">{{ item.question.points }} 分</span>
           </div>
           <mj-view [value]="item.question.text" [figures]="item.question.figures" [exam]="item.exam" />
+          @if (item.linked?.length) {
+            <details>
+              <summary>随题复用的客观小问 · {{ item.linked?.length }} 题</summary>
+              @for (child of item.linked; track $index) {
+                <article class="note">
+                  <b>原卷 {{ child.source_no }} · {{ child.points }} 分</b>
+                  <mj-view [value]="child.text" [figures]="child.figures" [exam]="item.exam" />
+                  @for (opt of child.options; track $index) {
+                    <div class="report-option">
+                      <b>{{ letter($index) }}.</b
+                      ><mj-view [value]="opt" [figures]="child.figures" [exam]="item.exam" />
+                    </div>
+                  }
+                  <b>答案 {{ child.correct.join('、') }}</b>
+                  <mj-view [value]="child.rubric" />
+                </article>
+              }
+            </details>
+          }
           <details>
             <summary>参考答案与评分标准</summary>
             <mj-view class="note" [value]="item.question.rubric" />
@@ -52,6 +71,7 @@ export class Bank {
   items: BankEntry[] = [];
   term = '';
   page = 1;
+  letter = letter;
   constructor() {
     this.api
       .get<{ items: BankEntry[] }>('/bank')

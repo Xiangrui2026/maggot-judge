@@ -48,6 +48,8 @@ struct Page {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 struct Topic {
     label: String,
+    #[serde(default)]
+    objective_parts: Vec<String>,
     paper: Vec<usize>,
     #[serde(default)]
     key: Vec<usize>,
@@ -99,7 +101,9 @@ fn planned(mut topics: Vec<Topic>, paper: &[Page], key: &[Page]) -> Result<Vec<T
         t.paper.dedup();
         t.key.sort_unstable();
         t.key.dedup();
-        if t.label.is_empty()
+        if t.objective_parts.len() > 199
+            || t.objective_parts.iter().any(|n| n.chars().count() > 80)
+            || t.label.is_empty()
             || t.label.chars().count() > 120
             || !labels.insert(t.label.clone())
             || t.paper.is_empty()
@@ -208,7 +212,7 @@ impl<'a> Run<'a> {
                 .await?;
         let mut hash = Sha256::new();
         for part in [
-            b"agent-v3-validate".as_slice(),
+            b"agent-v4-mixed".as_slice(),
             raw,
             answers,
             system.as_bytes(),
@@ -309,7 +313,7 @@ impl<'a> Run<'a> {
         } else {
             ("试卷", "outline")
         };
-        const INDEX: &str = r#"你是考试文档的页码索引员。只建立目录，不要解题，不输出原文或整页答案。逐页返回 JSON {"pages":[{"page":1,"summary":"原题号、短标题、起止小问、主题关键词、续上页或接下页、图表和公式线索","blank":false,"figures":1,"formulas":3}]}。每张图片必须有且只有一项，页码由用户给出。summary 每页不超过 250 字，保留所有原题号。仅封面、说明或空白且与题目无关的页面才标 blank=true。图片和公式估计数量按页填写。题目或答案跨页时标出续接关系。"#;
+        const INDEX: &str = r#"你是考试文档的页码索引员。只建立目录，不要解题，不输出原文或整页答案。逐页返回 JSON {"pages":[{"page":1,"summary":"原题号、短标题、起止小问、主题关键词、续上页或接下页、图表和公式线索","blank":false,"figures":1,"formulas":3}]}。每张图片必须有且只有一项，页码由用户给出。summary 每页不超过 250 字，保留所有原题号。特别写明大题中出现的独立单选、多选、判断小问号、选项字母范围及其所处位置。仅封面、说明或空白且与题目无关的页面才标 blank=true。图片和公式估计数量按页填写。题目或答案跨页时标出续接关系。"#;
         let out = self.batches(stage, pages.len(), 3, |first, last| async move {
             let detail = format!("定位{kind}第 {} 页的题号、跨页内容、插图和公式", interval(first, last));
             self.progress(stage, &detail, first - 1, pages.len()).await?;
@@ -335,7 +339,7 @@ impl<'a> Run<'a> {
         }
         self.progress("match", "核对题号顺序，匹配每题所在的试卷和答案页", 0, 1)
             .await?;
-        let rule = r#"根据两份目录规划试题提取。只输出 JSON {"items":[{"label":"第1题，简短主题","paper":[1,2],"key":[1,2,3],"uncertain":false}]}。每项是一道可以独立评分的试题，label 唯一且保留原题号，严格按原卷顺序。每道单选、多选、判断题独立成项。主观题按教师分值的独立计分单位分组，默认同一大题的主观小问放在同一项。共享材料页放进所有使用者的 paper。两种页码各自从 1 开始，用数组列出实际涉及的所有物理页，包括跨页续文。覆盖每张非空试题页、对应解答及必要说明页。仅关联相关页面，避免将整本答案关联到每题。答案无法对应时 key 为空数组，标记 uncertain，不得补造题目或答案。"#;
+        let rule = r#"根据两份目录规划试题提取。只输出 JSON {"items":[{"label":"第1题，简短主题","paper":[1,2],"key":[1,2,3],"uncertain":false}]}。每项是一道可以独立评分的试题，label 唯一且保留原题号，严格按原卷顺序。纯客观题每道单选、多选、判断题独立成项。一道大题既有主观又有独立客观小问时，整道大题只计划一项，在该项额外填写 "objective_parts":["4(1)","4(3)"] 列出其中客观小问的完整编号，提取时再将它们拆分，不要重复计划。主观题按教师分值的独立计分单位分组，默认同一大题的主观小问放在同一项。共享材料页放进所有使用者的 paper。两种页码各自从 1 开始，用数组列出实际涉及的所有物理页，包括跨页续文。覆盖每张非空试题页、对应解答及必要说明页。仅关联相关页面，避免将整本答案关联到每题。答案无法对应时 key 为空数组，标记 uncertain，不得补造题目或答案。"#;
         let args =
             json!({"paper":paper,"key":key,"teacher_note":input.note,"scoring":input.scoring});
         let mut brief = args.to_string();
@@ -421,7 +425,7 @@ impl Run<'_> {
         start: usize,
         end: usize,
         reduce: bool,
-    ) -> Result<Questions> {
+    ) -> Result<Vec<Questions>> {
         let topics = &x.topics[start..end];
         let p = unique_pages(topics, false);
         let k = unique_pages(topics, true);
@@ -440,7 +444,7 @@ impl Run<'_> {
             choose(x.input.key, &k)
         };
         let system = format!(
-            "{}\n{}\n本次只负责指定题目。按 targets 中的顺序提取，恰好返回 {} 道独立题目。只读目标，忽略其他题目。paper_pages、answer_pages 均为各自 PDF 的物理页码，图片按页码列表排序，返回 page、figures.page 必须使用试卷的绝对物理页码。若提供 fragments，则这些是原页已摘取的转录片段，按其绝对页码拼合。不得使用答案页裁图。跨页、表格、公式、结构式必须原位保留。数学公式写为 $...$ 或 $$...$$，化学式、反应式优先用 mhchem。复杂公式和结构式另附原图，原公式图注以“原公式”开头。若材料不足，标 uncertain 并在 notice 中说明，切勿把缺失内容编进题目。",
+            "{}\n{}\n本次只负责指定题目。按 targets 中的顺序提取，顶层恰好返回 {} 项。混合题的客观小问（含 targets.objective_parts 提示和原卷上发现的其他独立选择或判断）放在所属题 embedded 中，在原文处标记位置，父题分值填写大题总分。只读目标，忽略其他题目。paper_pages、answer_pages 均为各自 PDF 的物理页码，图片按页码列表排序，返回 page、figures.page 必须使用试卷的绝对物理页码。若提供 fragments，则这些是原页已摘取的转录片段，按其绝对页码拼合。不得使用答案页裁图。跨页、表格、公式、结构式必须原位保留。数学公式写为 $...$ 或 $$...$$，化学式、反应式优先用 mhchem。复杂公式和结构式另附原图，原公式图注以“原公式”开头。若材料不足，标 uncertain 并在 notice 中说明，切勿把缺失内容编进题目。",
             x.input.system,
             prompts::FORMAT,
             topics.len()
@@ -468,7 +472,7 @@ impl Run<'_> {
             .agent
             .step(&system, &data.to_string(), &pics, "questions")
             .await?;
-        let mut qs = ai::parse_questions(raw).map_err(Error::with_split)?;
+        let mut qs = ai::parse_groups(raw).map_err(Error::with_split)?;
         if qs.len() != topics.len() {
             return Err(Error::batch(&format!(
                 "需要提取 {} 题，实际返回 {} 题，请核对原卷题号和小问划分",
@@ -476,24 +480,34 @@ impl Run<'_> {
                 qs.len()
             )));
         }
-        for (q, t) in qs.iter_mut().zip(topics) {
-            if q.page.is_none_or(|n| !t.paper.contains(&(n as usize))) {
-                q.page = Some(t.paper[0] as u32);
-                if t.paper.len() > 1 {
-                    mark(q, "题干跨页，请核对起始页。")
+        for (group, t) in qs.iter_mut().zip(topics) {
+            if group.len() - 1 < t.objective_parts.len() && group[0].written() {
+                mark(
+                    &mut group[0],
+                    "原卷目录提示还有客观小问，请检查是否漏拆、题号与分值是否对应。",
+                );
+            }
+            for q in group {
+                if q.page.is_none_or(|n| !t.paper.contains(&(n as usize))) {
+                    q.page = Some(t.paper[0] as u32);
+                    if t.paper.len() > 1 {
+                        mark(q, "题干跨页，请核对起始页。")
+                    }
                 }
-            }
-            if t.uncertain || t.key.is_empty() {
-                mark(q, "题号或部分答案页未完整匹配，请核对参考答案和分值。");
-            }
-            for f in &mut q.figures {
-                if !t.paper.contains(&(f.page as usize)) {
-                    f.page = q.page.unwrap_or(t.paper[0] as u32);
-                    f.rect = figures::WHOLE;
+                if t.uncertain || t.key.is_empty() {
+                    mark(q, "题号或部分答案页未完整匹配，请核对参考答案和分值。");
+                }
+                for f in &mut q.figures {
+                    if !t.paper.contains(&(f.page as usize)) {
+                        f.page = q.page.unwrap_or(t.paper[0] as u32);
+                        f.rect = figures::WHOLE;
+                    }
                 }
             }
         }
-        validate_batch(&qs, x.input.paper.len()).map_err(Error::with_split)?;
+        for group in &qs {
+            validate_batch(group, x.input.paper.len()).map_err(Error::with_split)?;
+        }
         Ok(qs)
     }
     async fn large(&self, m: &dyn DocumentModel, input: &AnalysisInput<'_>) -> Result<Questions> {
@@ -522,12 +536,12 @@ impl Run<'_> {
             parts.push_back((i, end));
             i = end;
         }
-        let mut out = vec![];
+        let mut groups = vec![];
         while let Some((start, end)) = parts.pop_front() {
             let part = format!("items-{start}-{end}");
             let split = format!("split-{part}");
-            if let Some(old) = self.load::<Questions>(&part).await? {
-                out.extend(old);
+            if let Some(old) = self.load::<Vec<Questions>>(&part).await? {
+                groups.extend(old);
                 continue;
             }
             let reduced = self.load::<bool>(&split).await?.unwrap_or(false);
@@ -543,7 +557,7 @@ impl Run<'_> {
                 match self.extract(&x, start, end, reduced).await {
                     Ok(qs) => {
                         self.save(&part, &qs).await?;
-                        out.extend(qs);
+                        groups.extend(qs);
                         continue;
                     }
                     Err(e)
@@ -566,10 +580,19 @@ impl Run<'_> {
             parts.push_front((mid, end));
             parts.push_front((start, mid));
         }
-        for (q, t) in out.iter_mut().zip(&topics) {
-            q.key_pages = t.key.iter().map(|p| *p as u32).collect();
+        // A source target and its extracted objective parts keep the same
+        // page mapping, even if neighbouring batches were split or resumed.
+        let mut out = vec![];
+        let mut mapping = vec![];
+        for (group, t) in groups.into_iter().zip(&topics) {
+            for mut q in group {
+                q.key_pages = t.key.iter().map(|p| *p as u32).collect();
+                mapping.push(t.clone());
+                out.push(q);
+            }
         }
-        audit(&mut out, &topics, &paper);
+        validate_batch(&out, input.paper.len())?;
+        audit(&mut out, &mapping, &paper);
         Ok(out)
     }
 }

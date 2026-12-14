@@ -905,6 +905,12 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
                     } else if n == 7 {
                         return Err(Error::batch("上游超时 HTTP 504"));
                     }
+                    if n == 2 {
+                        return Ok(
+                            json!([{"kind":"written","source_no":"2","page":n,"points":10,"rubric":"评分说明","text":"2. [[客观1]] 再说明理由。",
+                            "embedded":[{"kind":"bool","points":2,"source_no":"2(1)","text":"判断","options":["正确","错误"],"correct":["B"]}]}]),
+                        );
+                    }
                     Ok(
                         json!([{"kind":"written","page":n,"points":10,"rubric":"评分说明","text":format!("第 {n} 题")}]),
                     )
@@ -974,10 +980,13 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         .await
         .unwrap();
     let qs = resumed.process(&model, input).await.unwrap();
-    assert_eq!(qs.len(), 9);
-    assert_eq!(qs[2].key_pages, vec![5, 6]);
+    assert_eq!(qs.len(), 10);
+    assert_eq!(qs[1].points, 8.);
+    assert_eq!(qs[2].source_no, "2(1)");
+    assert_eq!(qs[2].key_pages, vec![3, 4]);
+    assert_eq!(qs[3].key_pages, vec![5, 6]);
     assert!(qs.iter().all(|q| q.public().get("key_pages").is_none()));
-    assert!(qs[8].uncertain && !qs[8].text.contains("[[图1]]"));
+    assert!(qs[9].uncertain && !qs[9].text.contains("[[图1]]"));
     assert_eq!(model.indexes.load(SeqCst), 11);
     assert_eq!(model.plans.load(SeqCst), 2);
     assert_eq!(model.fragments.load(SeqCst), 2);
@@ -1181,3 +1190,4 @@ async fn realign_only_on_own_unpublished_copy_preserves_other_material() {
     );
 }
 mod live_grading;
+mod offline;

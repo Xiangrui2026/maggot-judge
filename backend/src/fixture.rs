@@ -189,5 +189,67 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
     result.validate(&settings)?;
     check(cents(result.score) == 1500, "折算未通过")?;
     println!("Markdown conversion OK");
+    // The original label deliberately has no relationship to the online
+    // number. Reading the printed question number as the answer key is wrong.
+    let paper = images(
+        s,
+        &pdf(&[
+            "7. A mixed question. Total 8 points.",
+            "7.1 Single choice. Which is bigger? A. 2   B. 5   [2 points]",
+            "7.2 Explain the comparison. [4 points]",
+            "7.3 True or false: Five is odd. [2 points]",
+        ]),
+    )
+    .await?;
+    let key = images(
+        s,
+        &pdf(&[
+            "7.1 B. 5 is greater than 2. [2 points]",
+            "7.2 5 - 2 = 3 is positive. [4 points]",
+            "7.3 True. [2 points]",
+        ]),
+    )
+    .await?;
+    let sheet = images(
+        s,
+        &pdf(&[
+            "7.1  My final answer is A.",
+            "7.2  5 - 2 = 3 > 0.",
+            "7.3  False.",
+        ]),
+    )
+    .await?;
+    let mixed = model
+        .analyze(crate::ai::AnalysisInput {
+            paper: &paper,
+            key: &key,
+            layout: &Default::default(),
+            system: crate::prompts::DEFAULT,
+            note: "原卷第 7 题为一道混合题，请保持小问原号 7.1、7.2、7.3。",
+            scoring: "第 7 题合计 8 分。7.1 单选 2 分，7.2 说明理由 4 分，7.3 判断 2 分。",
+        })
+        .await?;
+    validate_questions(&mixed)?;
+    check(
+        mixed.len() == 3
+            && mixed[0].written()
+            && cents(mixed[0].points) == 400
+            && crate::origins::labels(&mixed[0]).eq(["7.1", "7.3"])
+            && mixed[1].kind == Kind::Single
+            && mixed[1].correct == ["B"]
+            && mixed[2].kind == Kind::Bool
+            && mixed[2].correct == ["A"],
+        "混合题拆分、原位标注或分值核算未通过",
+    )?;
+    let second = crate::grading::Run::start(&pool, "exam", "sheet", 2, &mixed, &sheet).await?;
+    let scan = second.scan(&reader, &mixed, &sheet).await?;
+    check(
+        scan.warning.is_none()
+            && scan.answers.get(&2).is_some_and(|v| v == &["A"])
+            && scan.answers.get(&3).is_some_and(|v| v == &["B"])
+            && objective(&mixed, &scan.answers)? == 0,
+        "按混合题原卷编号识别未通过",
+    )?;
+    println!("Mixed question, inline references and original answer numbers OK");
     Ok(())
 }

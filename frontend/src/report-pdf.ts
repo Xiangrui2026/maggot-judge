@@ -91,7 +91,11 @@ function question(q: Report, exam: string) {
     section(
       'rp-heading',
       el('b', 'rp-num', pad(q.number)),
-      el('b', 'rp-kind', kinds[q.question.kind]),
+      el(
+        'b',
+        'rp-kind',
+        kinds[q.question.kind] + (q.question.source_no ? ' · 原卷 ' + q.question.source_no : '')
+      ),
       el(
         'span',
         'rp-earned' + (q.points === q.question.points ? ' full' : ''),

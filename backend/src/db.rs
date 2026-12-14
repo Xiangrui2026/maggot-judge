@@ -70,6 +70,8 @@ pub struct Attempt {
     pub student: String,
     pub name: String,
     pub imported: bool,
+    pub paper_answers: bool,
+    pub scan_record: Option<Data<Value>>,
     pub scan_warning: Option<String>,
     pub grading_warning: Option<String>,
     pub state: String,
@@ -88,6 +90,9 @@ pub struct Attempt {
     pub version: i64,
 }
 impl Attempt {
+    pub fn reads_paper(&self) -> bool {
+        self.imported || self.paper_answers
+    }
     pub fn active(&self) -> bool {
         matches!(self.state.as_str(), "running" | "paused")
     }
@@ -102,7 +107,7 @@ impl Attempt {
         }
     }
     pub fn summary(&self) -> Value {
-        json!({"id":self.id,"state":self.state,"started":self.started,"deadline":self.deadline,"pausedAt":self.paused_at,"submitted":self.submitted,"hasSheet":self.has_sheet,"score":self.score.map(units),"version":self.version})
+        json!({"id":self.id,"state":self.state,"started":self.started,"deadline":self.deadline,"pausedAt":self.paused_at,"submitted":self.submitted,"hasSheet":self.has_sheet,"paperAnswers":self.reads_paper(),"score":self.score.map(units),"version":self.version})
     }
     pub fn for_teacher(&self) -> Value {
         let mut v = self.summary();

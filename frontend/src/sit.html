@@ -64,13 +64,57 @@
             ><a [href]="pdf" nz-button download><mj-i n="download" />下载 PDF</a>
           </div>
         </section>
-        @for (q of qs; track $index; let i = $index) {
-          <section class="panel question" [id]="'q' + (i + 1)">
+        @if (numbers.length) {
+          <section class="panel compact mode-panel">
             <div class="row between wrap">
-              <div class="row">
-                <span class="number">{{ i + 1 }}</span
-                ><b>{{ kinds[q.kind] }}</b
+              <b>客观题作答方式</b>
+              <div class="paper-modes" role="group" aria-label="客观题作答方式">
+                <button
+                  type="button"
+                  [attr.aria-pressed]="!whole"
+                  [disabled]="locked"
+                  (click)="answerMode(false)"
+                >
+                  在线答题卡
+                </button>
+                <button
+                  type="button"
+                  [attr.aria-pressed]="whole"
+                  [disabled]="locked"
+                  (click)="answerMode(true)"
+                >
+                  整卷 PDF
+                </button>
+              </div>
+            </div>
+            @if (whole) {
+              <p class="small">
+                将从{{ t.hasSheet ? '已上传的' : '你上传的' }} PDF
+                识别所有客观题，在线选择不计分。请按原卷题号标明最终答案。
+                <button class="textbtn" (click)="jump(0)">
+                  {{ t.hasSheet ? '核对整卷' : '上传整卷' }} ↓
+                </button>
+              </p>
+              @if (!t.hasSheet) {
+                <p class="small warn">请在截止前上传。上传成功前，超时仍按已保存的在线答题卡收卷。</p>
+              }
+            } @else {
+              <p class="small muted">客观题按在线选择计分。写在纸上的选择题请改用整卷 PDF。</p>
+            }
+          </section>
+        }
+        @for (q of qs; track $index; let i = $index) {
+          <section class="panel question" tabindex="-1" [id]="'q' + (i + 1)">
+            <div class="row between wrap">
+              <div class="row wrap">
+                <span class="number">{{ i + 1 }}</span><b>{{ kinds[q.kind] }}</b
                 ><span class="muted">{{ q.points }} 分</span>
+                @if (q.source_no) {
+                  <span class="source-no">原卷 {{ q.source_no }}</span>
+                }
+                @if (parents.get(i + 1); as parent) {
+                  <button class="textbtn small" (click)="jump(parent)">返回第 {{ parent }} 题材料 ↑</button>
+                }
               </div>
               @if (q.page) {
                 <button class="textbtn" (click)="preview(q.page)">
@@ -78,35 +122,56 @@
                 </button>
               }
             </div>
-            <mj-view class="stem" [value]="q.text" [figures]="q.figures" [exam]="t.exam.id" />
+            <mj-view
+              class="stem"
+              [value]="q.text"
+              [links]="links"
+              (go)="jump($event)"
+              [figures]="q.figures"
+              [exam]="t.exam.id"
+            />
             @if (q.kind === 'written') {
-              <p class="muted small">请在答题纸上标明题号作答，完成后在页面底部统一上传。</p>
+              <p class="muted small">
+                请在答题纸上标明{{
+                  q.source_no ? '原卷题号 ' + q.source_no : '题号'
+                }}作答，完成后在页面底部统一上传。
+              </p>
             } @else {
               @if (q.kind === 'multi') {
                 <p class="muted small">
                   可选择多项。{{ q.partial ? '漏选且无错选得 ' + q.partial + ' 分。' : '须全部选对。' }}
                 </p>
               }
+              @if (whole) {
+                <div class="paper-hint">请在纸上作答</div>
+              }
               <div class="options">
                 @for (opt of q.options; track $index; let j = $index) {
                   <button
                     class="choice row"
                     [class.multi]="q.kind === 'multi'"
-                    [attr.aria-pressed]="!!t.answers[i + 1]?.includes(letter(j))"
-                    [disabled]="locked"
+                    [attr.aria-pressed]="!whole && !!t.answers[i + 1]?.includes(letter(j))"
+                    [disabled]="locked || whole"
+                    [class.paper-only]="whole"
                     (click)="choose(i + 1, letter(j))"
                   >
-                    <b>{{ letter(j) }}</b
-                    ><mj-view [value]="opt" [figures]="q.figures" [exam]="t.exam.id" />
+                    <b>{{ letter(j) }}</b><mj-view [value]="opt" [figures]="q.figures" [exam]="t.exam.id" />
                   </button>
                 }
               </div>
             }
           </section>
         }
-        @if (written) {
-          <section class="panel stack" id="q0">
-            <h2>主观题答题纸</h2>
+        @if (written || whole) {
+          <section class="panel stack" id="q0" tabindex="-1">
+            <h2>{{ whole ? '上传整卷 PDF' : '主观题答题纸' }}</h2>
+            @if (whole) {
+              <nz-alert
+                nzType="info"
+                nzShowIcon
+                nzMessage="请在同一份 PDF 中包含所有客观题和主观题，保留原卷题号、小问号和最终选项。"
+              />
+            }
             <p class="muted">
               只用当前登录账号识别考生，文件名不限。请标明题号，确保字迹清楚、页面朝向正确，上传未加密的
               PDF。重新上传成功后替换旧文件。
@@ -121,7 +186,10 @@
               <div class="upload">
                 <mj-i [n]="t.hasSheet ? 'ok' : 'upload'" [size]="32" />
                 <h4>{{ busy ? '处理中…' : t.hasSheet ? '已上传，点击可替换' : '点击选择或拖入答题纸' }}</h4>
-                <p>按题号合并，建议「用户名-答题纸.pdf」 · 最多 50 页 / 20 MB</p>
+                <p>
+                  按题号合并，建议「{{ whole ? '用户名-整卷.pdf' : '用户名-答题纸.pdf' }}」 · 最多 50 页 / 20
+                  MB
+                </p>
               </div></nz-upload
             >
             @if (t.hasSheet) {
@@ -147,13 +215,17 @@
       }
       <aside class="panel answer-card stack" [class.show]="card">
         <div class="row between">
-          <h2>客观题答题卡</h2>
-          <span class="muted">{{ answered }} / {{ numbers.length }}</span
-          ><button class="icon mobile" aria-label="关闭答题卡" (click)="card = false">
+          <h2>{{ whole ? '整卷作答' : '客观题答题卡' }}</h2>
+          @if (!whole) {
+            <span class="muted">{{ answered }} / {{ numbers.length }}</span>
+          }
+          <button class="icon mobile" aria-label="关闭答题卡" (click)="card = false">
             <mj-i n="close" />
           </button>
         </div>
-        @if (numbers.length) {
+        @if (whole) {
+          <p class="muted small">所有 {{ numbers.length }} 道客观题均从学生答卷识别。待老师复核后查分。</p>
+        } @else if (numbers.length) {
           <nz-progress
             [nzPercent]="(answered / numbers.length) * 100"
             [nzShowInfo]="false"
@@ -166,6 +238,11 @@
                   {{ n }}
                 </button>
                 <div class="row wrap gap4">
+                  @if (qs[n - 1].source_no) {
+                    <button type="button" class="source-jump" (click)="jump(n)">
+                      原卷 {{ qs[n - 1].source_no }}
+                    </button>
+                  }
                   @for (opt of qs[n - 1].options; track $index; let j = $index) {
                     <button
                       [disabled]="locked"
@@ -184,17 +261,18 @@
         } @else {
           <span class="muted">本场无客观题</span>
         }
-        @if (written) {
+        @if (written || whole) {
           <button class="sheet-status row between" (click)="jump(0)">
-            <span>主观题答题纸</span
-            ><b>{{ t.hasSheet ? '已上传' : '待上传' }} <mj-i n="right" [size]="13" /></b>
+            <span>{{ whole ? '整卷 PDF' : '主观题答题纸' }}</span><b
+              >{{ t.hasSheet ? '已上传' : '待上传' }} <mj-i n="right" [size]="13"
+            /></b>
           </button>
         }
         <button nz-button nzType="primary" nzBlock [disabled]="locked" (click)="submit()">提交答卷</button>
       </aside>
     </div>
     <button class="mobile card-toggle" nz-button (click)="card = true">
-      <mj-i n="list" />答题卡 {{ answered }} / {{ numbers.length }}
+      <mj-i n="list" />{{ whole ? '整卷 PDF' : '答题卡 ' + answered + ' / ' + numbers.length }}
     </button>
     <nz-modal
       [(nzVisible)]="paper"
@@ -214,18 +292,25 @@
       (nzOnCancel)="confirm = false"
     >
       <ng-container *nzModalContent>
-        @if (answered < numbers.length) {
-          <nz-alert
-            nzType="warning"
-            nzShowIcon
-            [nzMessage]="'还有 ' + (numbers.length - answered) + ' 道客观题未作答。'"
-          />
+        @if (whole) {
+          <p>
+            将以已上传的整卷 PDF 为准，识别其中
+            {{ numbers.length }} 道客观题。在线答题卡不计分。请确认所有页面已上传，交卷后不能修改。
+          </p>
+        } @else {
+          @if (answered < numbers.length) {
+            <nz-alert
+              nzType="warning"
+              nzShowIcon
+              [nzMessage]="'还有 ' + (numbers.length - answered) + ' 道客观题未作答。'"
+            />
+          }
+          <p>
+            客观题已完成 {{ answered }} / {{ numbers.length }}。{{
+              written ? '主观题答题纸已上传。' : ''
+            }}交卷后不能修改。
+          </p>
         }
-        <p>
-          客观题已完成 {{ answered }} / {{ numbers.length }}。{{
-            written ? '主观题答题纸已上传。' : ''
-          }}交卷后不能修改。
-        </p>
       </ng-container></nz-modal
     >
   }

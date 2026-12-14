@@ -214,6 +214,7 @@ export interface Figure {
   origin?: string;
 }
 export interface Question {
+  source_no?: string;
   figures?: Figure[];
   notice?: string;
   kind: Kind;
@@ -231,6 +232,7 @@ export interface AnalysisProgress {
   pulse?: Pulse;
   stage:
     | 'read'
+    | 'read-check'
     | 'evidence-check'
     | 'transcribe'
     | 'evidence'
@@ -285,6 +287,11 @@ export interface Report {
 }
 export interface Attempt {
   grading?: AnalysisProgress;
+  paperAnswers?: boolean;
+  scanRecord?: Record<
+    number,
+    { state: 'read' | 'blank' | 'unclear' | 'conflict' | 'missing'; pages: number[]; answer: string[] }
+  >;
   scanWarning?: string;
   gradingWarning?: string;
   id: string;
@@ -325,10 +332,17 @@ export interface Score extends Attempt {
   report?: Report[];
 }
 export interface BankEntry {
+  linked?: Question[];
   exam: string;
   title: string;
   question: Question;
   number: number;
+}
+export function paperLinks(questions: Question[]) {
+  const index = new Map<string, number>();
+  for (const [i, q] of questions.entries())
+    if (q.source_no && q.kind !== 'written') index.set(q.source_no, i + 1);
+  return index;
 }
 export const kinds: Record<Kind, string> = {
   single: '单选题',

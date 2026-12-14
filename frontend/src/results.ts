@@ -6,7 +6,7 @@ import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzResultModule } from 'ng-zorro-antd/result';
 import { NzSpinModule } from 'ng-zorro-antd/spin';
-import { Icon, Score, Api, stamp, letter, kinds, Report } from './ui';
+import { paperLinks, Icon, Score, Api, stamp, letter, kinds, Report } from './ui';
 @Component({
   selector: 'mj-results',
   imports: [
@@ -35,7 +35,13 @@ export class Results implements OnDestroy {
   exporting = '';
   missedOnly = false;
   missed: Report[] = [];
+  links = paperLinks([]);
+  openPart(n: number) {
+    if (this.missedOnly && !this.missed.some((row) => row.number === n)) this.missedOnly = false;
+    requestAnimationFrame(() => this.jump('analysis-' + n));
+  }
   private update(score: Score) {
+    this.links = paperLinks(score.report?.map((r) => r.question) ?? []);
     this.r = score;
     this.missed = score.report?.filter((row) => row.points < row.question.points) ?? [];
     if (!this.missed.length) this.missedOnly = false;

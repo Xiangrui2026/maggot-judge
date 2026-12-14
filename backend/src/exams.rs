@@ -302,9 +302,29 @@ pub async fn retry(
 pub async fn bank(State(s): State<App>, u: User) -> Reply {
     u.require_teacher()?;
     let rows=sqlx::query_as::<_,(String,String,i64,Data<Question>)>("SELECT e.id,json_extract(e.settings,'$.title'),q.number,q.item FROM questions q JOIN exams e ON q.exam=e.id WHERE e.owner=? AND json_extract(q.item,'$.kind')='written' ORDER BY e.created DESC,q.number").bind(&u.sub).fetch_all(&s.db).await?;
-    Ok(Json(
-        json!({"items":rows.into_iter().map(|(id,title,n,q)|json!({"exam":id,"title":title,"number":n,"question":q})).collect::<Vec<_>>()}),
-    ))
+    let mut linked = std::collections::HashMap::new();
+    let mut items = vec![];
+    for (id, title, n, q) in rows {
+        let mut parts = vec![];
+        if q.text.contains(origins::PREFIX) {
+            if !linked.contains_key(&id) {
+                linked.insert(
+                    id.clone(),
+                    questions(&mut *s.db.acquire().await?, &id).await?,
+                );
+            }
+            for label in origins::labels(&q) {
+                if let Some(child) = linked[&id]
+                    .iter()
+                    .find(|v| !v.written() && v.source_no == label)
+                {
+                    parts.push(child)
+                }
+            }
+        }
+        items.push(json!({"exam":id,"title":title,"number":n,"question":q,"linked":parts}));
+    }
+    Ok(Json(json!({"items":items})))
 }
 
 /// Reuse original materials without changing any live exam or student records.

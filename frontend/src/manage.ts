@@ -136,6 +136,7 @@ export class Manage implements OnDestroy {
   phases = {
     figures: '逐页校对配图',
     read: '识别答题卡',
+    'read-check': '复查未定位的客观题',
     evidence: '定位作答',
     mark: '主观题阅卷',
     calculate: '分数折算',

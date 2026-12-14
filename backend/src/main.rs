@@ -14,6 +14,7 @@ mod fixture;
 mod grading;
 mod graphics;
 mod layout;
+mod origins;
 mod papers;
 mod placement;
 mod progress;

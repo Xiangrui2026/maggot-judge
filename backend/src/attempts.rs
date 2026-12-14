@@ -64,6 +64,8 @@ pub struct Change {
     version: i64,
     action: Action,
     answers: Answers,
+    #[serde(rename = "paperAnswers", default)]
+    paper_answers: Option<bool>,
 }
 pub async fn action(
     State(s): State<App>,
@@ -89,20 +91,26 @@ pub async fn action(
     } else {
         check(a.state == "running", "请先继续考试")?;
         let qs = questions(&mut tx, &e.id).await?;
-        let points = objective(&qs, &v.answers)?;
+        let paper = v.paper_answers.unwrap_or(a.paper_answers);
+        check(
+            !paper || (a.has_sheet && qs.iter().any(|q| !q.written())),
+            "整卷模式需要含客观题的答卷 PDF，请先上传",
+        )?;
+        objective(&qs, &v.answers)?;
         match v.action {
             Action::Submit => {
                 check(
                     a.has_sheet || !qs.iter().any(Question::written),
                     "请先上传主观题答题纸 PDF",
                 )?;
-                finish(&mut tx, &a, &qs, &v.answers, points, t).await?;
+                check(paper == a.paper_answers, "答题方式有变动，请先保存再交卷")?;
+                finish(&mut tx, &a, &qs, &v.answers, t).await?;
             }
             Action::Pause | Action::Save => {
                 let pause = matches!(v.action, Action::Pause);
                 check(!pause || e.settings.pause, "本场考试禁止暂停")?;
-                sqlx::query("UPDATE attempts SET answers=?,state=?,paused_at=?,version=version+1 WHERE id=?")
-    .bind(Data(v.answers)).bind(if pause{"paused"}else{"running"}).bind(pause.then_some(t)).bind(&aid).execute(&mut *tx).await?;
+                sqlx::query("UPDATE attempts SET answers=?,state=?,paused_at=?,paper_answers=?,version=version+1 WHERE id=?")
+    .bind(Data(v.answers)).bind(if pause{"paused"}else{"running"}).bind(pause.then_some(t)).bind(paper).bind(&aid).execute(&mut *tx).await?;
             }
             Action::Resume => unreachable!(),
         }
@@ -116,13 +124,22 @@ async fn finish(
     a: &Attempt,
     qs: &[Question],
     answers: &Answers,
-    points: i64,
     t: i64,
 ) -> Result<()> {
     let written = qs.iter().any(Question::written);
     // A timed-out missing sheet still needs teacher confirmation of a zero.
     let scaled = exam(c, &a.exam).await?.settings.scaled();
-    let state = if !written && !scaled {
+    // An uploaded whole paper is the sole source of choices. Never count a
+    // superseded online draft, even if an objective-only attempt times out.
+    let (record, points) = if a.reads_paper() {
+        check(a.has_sheet, "缺少整卷答题纸，无法识别客观题")?;
+        (Answers::new(), None)
+    } else {
+        (answers.clone(), Some(objective(qs, answers)?))
+    };
+    let state = if a.reads_paper() {
+        "queued"
+    } else if !written && !scaled {
         "graded"
     } else if a.has_sheet || scaled {
         "queued"
@@ -130,7 +147,7 @@ async fn finish(
         "review"
     };
     sqlx::query("UPDATE attempts SET answers=?,state=?,objective=?,submitted=?,score=?,version=version+1 WHERE id=?")
- .bind(Data(answers)).bind(state).bind(points).bind(t).bind((state=="graded").then_some(points)).bind(&a.id).execute(&mut *c).await?;
+ .bind(Data(record)).bind(state).bind(points).bind(t).bind(if state=="graded"{points}else{None}).bind(&a.id).execute(&mut *c).await?;
     if state == "queued" {
         enqueue(c, &a.exam, &a.id).await?
     }
@@ -147,13 +164,12 @@ pub async fn expire(s: &App) -> Result<()> {
             continue;
         }
         let qs = questions(&mut tx, &a.exam).await?;
-        let points = objective(&qs, &a.answers)?;
         let end = if a.state == "paused" {
             e.settings.closes
         } else {
             a.deadline.min(e.settings.closes)
         };
-        finish(&mut tx, &a, &qs, &a.answers, points, end).await?;
+        finish(&mut tx, &a, &qs, &a.answers, end).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -161,6 +177,8 @@ pub async fn expire(s: &App) -> Result<()> {
 #[derive(Deserialize)]
 pub struct FileVersion {
     version: i64,
+    #[serde(rename = "paperAnswers", default)]
+    paper_answers: bool,
 }
 async fn sheet_file<T: serde::de::DeserializeOwned>(
     s: &App,
@@ -186,12 +204,7 @@ pub async fn sheet(
         let e = exam(&mut c, &a.exam).await?;
         visible(&a, &e, &u)?;
         check(
-            a.state == "running"
-                && !a.expired(&e, now())
-                && questions(&mut c, &a.exam)
-                    .await?
-                    .iter()
-                    .any(Question::written),
+            a.state == "running" && !a.expired(&e, now()),
             "当前不能上传答题纸",
         )?;
     }
@@ -205,13 +218,25 @@ pub async fn sheet(
         a.state == "running" && !a.expired(&e, now()),
         "答题已结束或暂停",
     )?;
+    let qs = questions(&mut tx, &a.exam).await?;
+    check(
+        if v.paper_answers {
+            qs.iter().any(|q| !q.written())
+        } else {
+            qs.iter().any(Question::written)
+        },
+        "请选择与本场考试对应的答卷类型",
+    )?;
     put_pdf(&mut tx, &a.exam, &aid, &data).await?;
-    sqlx::query("UPDATE attempts SET has_sheet=1,version=version+1 WHERE id=?")
+    sqlx::query("UPDATE attempts SET has_sheet=1,paper_answers=?,version=version+1 WHERE id=?")
+        .bind(v.paper_answers)
         .bind(&aid)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Json(json!({"version":a.version+1})))
+    Ok(Json(
+        json!({"version":a.version+1,"paperAnswers":v.paper_answers}),
+    ))
 }
 #[derive(Deserialize)]
 struct Import {
@@ -253,6 +278,7 @@ pub async fn inspect(State(s): State<App>, u: User, Path(aid): Path<String>) -> 
     e.manage(&u)?;
     check(!a.active(), "该学生尚未交卷")?;
     let mut out = a.for_teacher();
+    out["scanRecord"] = json!(a.scan_record);
     out["exam"] = e.summary();
     out["questions"] = json!(questions(&mut tx, &e.id).await?);
     out["answers"] = json!(a.answers);
@@ -270,6 +296,8 @@ pub struct Review {
     marks: Marks,
     answers: Answers,
     token: Option<String>,
+    #[serde(default, rename = "scanConfirmed")]
+    scan_confirmed: bool,
 }
 fn fingerprint(v: &Review) -> String {
     use sha2::{Digest, Sha256};
@@ -296,7 +324,7 @@ pub async fn calculate(
         "当前答卷无需折算",
     )?;
     check(
-        a.imported || a.answers.0 == v.answers,
+        a.reads_paper() || a.answers.0 == v.answers,
         "在线提交的客观题选项不可修改",
     )?;
     let qs = questions(&mut read, &a.exam).await?;
@@ -352,9 +380,15 @@ pub async fn review(
     )?;
     let qs = questions(&mut tx, &a.exam).await?;
     check(
-        a.imported || v.answers == a.answers.0,
+        a.reads_paper() || v.answers == a.answers.0,
         "在线提交的客观题选项不可修改",
     )?;
+    if a.reads_paper() && a.state != "graded" && qs.iter().any(|q| !q.written()) {
+        check(
+            (a.scan_warning.is_none() && a.objective.is_some()) || v.scan_confirmed,
+            "客观题存在未确认的识别结果，请对照答卷确认后登记",
+        )?;
+    }
     let (points, written, _) = breakdown(&qs, &v.answers, &v.marks)?;
     let calculation = if e.settings.scaled() {
         let calc:Data<Calculation>=sqlx::query_scalar("SELECT result FROM calculations WHERE attempt=? AND revision=? AND input_hash=? AND token=?").bind(&aid).bind(v.version).bind(fingerprint(&v)).bind(&v.token).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("评分已更改，请重新核算后确认"))?;

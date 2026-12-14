@@ -8,7 +8,9 @@
   <div class="page-head row between wrap">
     <div>
       <h1>复核答卷 · {{ v.name }}</h1>
-      <p>{{ v.imported ? '扫描卷 · 请逐项核对识别结果' : '在线答卷 · 客观题自动计分，可注明理由后修正' }}</p>
+      <p>
+        {{ v.paperAnswers ? '扫描卷 · 请逐项核对识别结果' : '在线答卷 · 客观题自动计分，可注明理由后修正' }}
+      </p>
     </div>
     <span class="digits">原始分 {{ points }} / {{ total(v.questions) }}</span>
   </div>
@@ -46,8 +48,8 @@
   }
   <div class="review-grid">
     @if (v.hasSheet) {
-      <aside class="panel pdf-side fit sticky">
-        <mj-pdf [src]="'/api/exams/' + v.exam.id + '/files/' + v.id" title="答题纸" />
+      <aside class="panel pdf-side fit sticky" id="paper-preview">
+        <mj-pdf #paperView [src]="'/api/exams/' + v.exam.id + '/files/' + v.id" title="答题纸" />
       </aside>
     } @else {
       <div class="panel fit">
@@ -60,12 +62,18 @@
     }
     <div class="stack">
       @for (q of v.questions; track $index; let i = $index) {
-        <section class="panel stack">
-          <div class="row between">
-            <b>第 {{ i + 1 }} 题 · {{ kinds[q.kind] }}</b
+        <section class="panel stack review-item" [id]="'review-' + (i + 1)" tabindex="-1">
+          <div class="row between wrap">
+            <b>第 {{ i + 1 }} 题 · {{ kinds[q.kind] }}{{ q.source_no ? ' · 原卷 ' + q.source_no : '' }}</b
             ><span class="muted">{{ q.points }} 分</span>
           </div>
-          <mj-view [value]="q.text" [figures]="q.figures" [exam]="v.exam.id" />
+          <mj-view
+            [value]="q.text"
+            [links]="links"
+            (go)="jump($event)"
+            [figures]="q.figures"
+            [exam]="v.exam.id"
+          />
           @if (q.kind === 'written') {
             <details>
               <summary>参考答案与评分标准</summary>
@@ -103,21 +111,38 @@
                 </div>
               }
             </details>
+            @if (v.scanRecord?.[i + 1]; as scan) {
+              <div class="scan-evidence row wrap" [class.attention]="!['read', 'blank'].includes(scan.state)">
+                <b
+                  >{{ scanLabels[scan.state]
+                  }}{{ scan.answer.length ? ' · ' + scan.answer.join('、') : '' }}</b
+                >
+                @for (p of scan.pages; track p) {
+                  <button type="button" class="textbtn" (click)="showPage(p)">
+                    答卷第 {{ p }} 页 <mj-i n="eye" [size]="14" />
+                  </button>
+                }
+              </div>
+            }
             <div class="row wrap">
-              <span>{{ v.imported ? '识别结果' : '学生选择' }}</span>
+              <span>{{ v.paperAnswers ? '核定选项' : '学生选择' }}</span>
               @for (opt of q.options; track $index; let j = $index) {
                 <button
                   [title]="opt"
                   class="letter"
                   [attr.aria-pressed]="!!v.answers[i + 1]?.includes(letter(j))"
                   (click)="choose(q, i + 1, letter(j))"
-                  [disabled]="!v.imported"
+                  [disabled]="!v.paperAnswers"
                 >
                   {{ letter(j) }}
                 </button>
               }
               @if (!v.answers[i + 1]?.length) {
-                <span class="muted">未作答</span>
+                <span class="muted">{{
+                  v.paperAnswers && !['blank', 'read'].includes(v.scanRecord?.[i + 1]?.state || '')
+                    ? '待核实'
+                    : '未作答'
+                }}</span>
               }
             </div>
             <span class="small muted"
@@ -184,9 +209,18 @@
     nzTitle="确认登记成绩？"
     (nzOnOk)="save()"
     [nzOkLoading]="busy"
+    [nzOkDisabled]="needsConfirmation && !scanConfirmed"
     (nzOnCancel)="confirm = false"
     ><ng-container *nzModalContent
       >本次将登记 {{ calc?.score ?? points }} 分，考生可立即查分。请确认已复核所有识别结果和建议分数。
+      @if (needsConfirmation) {
+        <label class="scan-evidence row attention"
+          ><input
+            type="checkbox"
+            [(ngModel)]="scanConfirmed"
+          />我已对照学生答卷核实所有未定位、识别不清或冲突的客观题。</label
+        >
+      }
       @if (calc) {
         <div class="note pre">{{ calc.explanation }}</div>
       }

@@ -850,3 +850,80 @@ test('interrupted conversion stays unregistered and a new edit replaces the stal
   await expect(page.locator('.ant-modal-body')).toContainText('18 分');
   expect(submissions).toBe(0);
 });
+test('embedded objective links and student whole-paper OCR keep the actual mark through review', async ({
+  page,
+  browser,
+}) => {
+  await login(page, 'teacher');
+  await page.goto('/manage/new');
+  await page.locator('#title').fill('化学竞赛 · 分题作答');
+  for (const label of ['发布前人工核对', '出分时立即开放'])
+    await page.locator('.rule-line').filter({ hasText: label }).locator('button').click();
+  const files = page.locator('input[type=file]');
+  await files.nth(0).setInputFiles(pdf('试卷.pdf'));
+  await files.nth(1).setInputFiles(pdf('参考答案.pdf'));
+  await page.getByText('创建并解析').click();
+  await expect(page.getByText('发布考试', { exact: true })).toBeVisible({ timeout: 55000 });
+  const source = page.getByLabel('第 1 题原卷题号', { exact: true });
+  await source.fill('4(1)');
+  await source.press('Tab');
+  await editRich(
+    page,
+    '第 4 题题干',
+    '4. 观察实验中发生的变化。\n\n【客观题 4(1)】\n\n（3）说明你选择的依据。'
+  );
+  await expect(page.locator('#edit-q-4 .scan-evidence')).toContainText('原卷 4(1)');
+  await source.fill('4(2)');
+  await source.press('Tab');
+  await expect(page.locator('#edit-q-4 .scan-evidence')).toContainText('原卷 4(2)');
+  await page.getByText('发布考试', { exact: true }).click();
+  await page.locator('.ant-modal-footer .ant-btn-primary').last().click();
+  await expect(page.getByText('分享考试')).toBeVisible();
+  await page.getByText('分享考试').click();
+  const url = await page.getByLabel('考试链接').inputValue();
+  await page.keyboard.press('Escape');
+  const student = await browser.newPage({ viewport: { width: 1366, height: 880 } });
+  await login(student, 'student');
+  await student.goto(url);
+  await student.getByText('开始考试', { exact: true }).click();
+  await student.getByText('开始计时', { exact: true }).click();
+  await expect(student.locator('.question')).toHaveCount(4);
+  await student.locator('#q4 .inline-choice').click();
+  await expect(student.locator('#q1')).toBeFocused();
+  await student.getByLabel('第1题 B', { exact: true }).click();
+  await expect(student.locator('.saved')).toHaveText('已保存');
+  await student.getByRole('button', { name: '返回第 4 题材料 ↑' }).click();
+  await expect(student.locator('#q4')).toBeFocused();
+  await shot(student, 'embedded-choice');
+  await student.setViewportSize({ width: 360, height: 850 });
+  await student.getByRole('button', { name: '整卷 PDF', exact: true }).click();
+  await expect(student.locator('#q1 .choice').first()).toBeDisabled();
+  await expect(student.locator('#q0')).toContainText('包含所有客观题');
+  await student.locator('input[type=file]').first().setInputFiles(pdf('学生整卷.pdf'));
+  await expect(student.getByText('已上传，点击可替换')).toBeVisible();
+  await student.reload();
+  await expect(student.locator('.paper-modes button').last()).toHaveAttribute('aria-pressed', 'true');
+  await width(student);
+  await shot(student, 'offline-phone');
+  await student.locator('.sitbar').getByText('交卷', { exact: true }).click();
+  await expect(student.locator('.ant-modal-body')).toContainText('在线答题卡不计分');
+  await student.getByText('确认交卷', { exact: true }).click();
+  await page.reload();
+  await page.getByRole('link', { name: '复核', exact: true }).click();
+  const q = page.locator('#review-1');
+  await expect(q.locator('.scan-evidence')).toContainText('已识别 · A');
+  await expect(q.locator('.letter').first()).toHaveAttribute('aria-pressed', 'true');
+  await q.getByRole('button', { name: /答卷第 1 页/ }).click();
+  await expect(page.locator('.review-grid canvas')).toBeVisible();
+  await shot(page, 'paper-review');
+  await q.locator('.letter').nth(1).click();
+  await expect(page.locator('.editor-footer')).toContainText('原始分 70');
+  await page.getByText('确认并登记成绩').click();
+  await page.locator('.ant-modal-footer .ant-btn-primary').click();
+  await expect(student.locator('.stats')).toContainText('70');
+  await student.locator('#analysis-4 .inline-choice').click();
+  await expect(student.locator('#analysis-1')).toBeFocused();
+  await expect(student.locator('#analysis-1')).toContainText('原卷 4(2)');
+  await width(student);
+  await student.close();
+});

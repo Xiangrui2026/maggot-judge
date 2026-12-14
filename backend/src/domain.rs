@@ -127,6 +127,9 @@ pub enum Kind {
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Question {
+    /// Original printed number (including subquestion). Never the answer key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_no: String,
     pub kind: Kind,
     pub text: String,
     #[serde(default)]
@@ -166,7 +169,7 @@ pub fn cents(v: f64) -> i64 {
 pub fn units(n: i64) -> f64 {
     n as f64 / 100.0
 }
-fn valid_points(v: f64) -> bool {
+pub(crate) fn valid_points(v: f64) -> bool {
     (0.0..=10000.0).contains(&v) && (v - units(cents(v))).abs() < 1e-8
 }
 impl Question {
@@ -174,7 +177,7 @@ impl Question {
         self.kind == Kind::Written
     }
     pub fn public(&self) -> serde_json::Value {
-        serde_json::json!({"kind":self.kind,"text":self.text,"options":self.options,"points":self.points,"partial":self.partial,"page":self.page,"figures":self.figures})
+        serde_json::json!({"source_no":self.source_no,"kind":self.kind,"text":self.text,"options":self.options,"points":self.points,"partial":self.partial,"page":self.page,"figures":self.figures})
     }
     fn selection(&self, a: &[String]) -> bool {
         !self.written()
@@ -245,6 +248,7 @@ impl Question {
 }
 pub fn validate_questions(q: &[Question]) -> Result<()> {
     check((1..=200).contains(&q.len()), "请设置 1–200 道题")?;
+    crate::origins::validate(q)?;
     for (i, item) in q.iter().enumerate() {
         item.validate()
             .map_err(|e| Error::bad(format!("第 {} 题 · {}", i + 1, e.message)))?;

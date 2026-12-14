@@ -7,7 +7,20 @@ import { NzAlertModule } from 'ng-zorro-antd/alert';
 import { NzModalModule } from 'ng-zorro-antd/modal';
 import { NzProgressModule } from 'ng-zorro-antd/progress';
 import { NzUploadModule, NzUploadFile } from 'ng-zorro-antd/upload';
-import { Icon, PdfViewer, Api, Attempt, Failure, letter, kinds, stamp, clock, select, data } from './ui';
+import {
+  paperLinks,
+  Icon,
+  PdfViewer,
+  Api,
+  Attempt,
+  Failure,
+  letter,
+  kinds,
+  stamp,
+  clock,
+  select,
+  data,
+} from './ui';
 @Component({
   selector: 'mj-sit',
   imports: [
@@ -42,6 +55,9 @@ export class Sit implements OnDestroy {
   retry = 0;
   paper = false;
   card = false;
+  whole = false;
+  links = paperLinks([]);
+  parents = new Map<number, number>();
   page = 1;
   confirm = false;
   done = false;
@@ -80,6 +96,15 @@ export class Sit implements OnDestroy {
       const a = await this.api.get<Attempt>(this.url);
       if (this.destroyed) return;
       this.a = a;
+      this.whole = !!a.paperAnswers;
+      this.links = paperLinks(this.qs);
+      this.parents.clear();
+      for (const [i, q] of this.qs.entries()) {
+        for (const ref of q.text.matchAll(/【客观题 ([^】\n]+)】/g)) {
+          const n = this.links.get(ref[1]);
+          if (n) this.parents.set(n, i + 1);
+        }
+      }
       this.problem = '';
       this.stale = false;
       this.dirty = false;
@@ -107,8 +132,32 @@ export class Sit implements OnDestroy {
       void this.router.navigate(['/results', a.exam.id], { replaceUrl: true });
     }
   }
+  async answerMode(whole: boolean) {
+    if (this.locked || !this.a || this.whole === whole) return;
+    if (!this.a.hasSheet) {
+      this.whole = whole;
+      this.card = false;
+      return;
+    }
+    this.busy = true;
+    clearTimeout(this.retry);
+    try {
+      await this.chain;
+      if (this.stale) return;
+      this.whole = whole;
+      await this.change('save');
+      this.api.note(whole ? '将从已上传的 PDF 识别客观题' : '将按在线答题卡计分');
+    } catch (e) {
+      this.whole = !!this.a.paperAnswers;
+      this.handle(e);
+      if (this.dirty) this.schedule(3000);
+    } finally {
+      this.busy = false;
+      this.tick();
+    }
+  }
   choose(n: number, l: string) {
-    if (this.locked || !this.a) return;
+    if (this.locked || !this.a || this.whole) return;
     select(this.qs[n - 1], this.a.answers, n, l);
     this.epoch++;
     this.dirty = true;
@@ -145,6 +194,7 @@ export class Sit implements OnDestroy {
       action,
       version: a.version,
       answers: a.answers || {},
+      paperAnswers: this.whole && a.hasSheet,
     });
     if (epoch === this.epoch) this.dirty = false;
     Object.assign(a, updated);
@@ -187,11 +237,12 @@ export class Sit implements OnDestroy {
     try {
       await this.flush();
       if (this.dirty || this.stale) return;
-      const r = await this.api.post<{ version: number }>(
+      const r = await this.api.post<{ version: number; paperAnswers: boolean }>(
         this.url + '/sheet',
-        data({ version: this.a.version }, { sheet: file })
+        data({ version: this.a.version, paperAnswers: this.whole }, { sheet: file })
       );
       this.a.hasSheet = true;
+      this.a.paperAnswers = r.paperAnswers;
       this.a.version = r.version;
       this.problem = '';
       this.api.note('答题纸已保存');
@@ -204,16 +255,21 @@ export class Sit implements OnDestroy {
   }
   submit() {
     this.card = false;
-    if (this.written && !this.a?.hasSheet) {
+    if ((this.written || this.whole) && !this.a?.hasSheet) {
       this.jump(0);
-      this.api.fail(new Error('请先上传主观题答题纸 PDF'));
+      this.api.fail(new Error(this.whole ? '请先上传含客观题的整卷 PDF' : '请先上传主观题答题纸 PDF'));
       return;
     }
     this.confirm = true;
   }
   jump(n: number) {
     this.card = false;
-    document.getElementById('q' + n)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const target = document.getElementById('q' + n);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({
+      block: 'start',
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    });
   }
   preview(n = 1) {
     this.page = n;

@@ -2,8 +2,10 @@
 @if (exam; as e) {
   <section class="panel info-head">
     <div class="row wrap">
-      <span class="badge" [attr.data-status]="phase(e.settings, now)">{{ phase(e.settings, now) }}</span
-      ><span class="muted">{{ e.settings.private ? '内部考试' : '公开考试' }} · {{ e.author }}</span>
+      <span class="badge" [attr.data-status]="phase(e.settings, now)">{{ phase(e.settings, now) }}</span><span
+        class="muted"
+        >{{ e.settings.private ? '内部考试' : '公开考试' }} · {{ e.author }}</span
+      >
     </div>
     <h1>{{ e.settings.title }}</h1>
     <p class="pre muted">{{ e.settings.description }}</p>
@@ -45,14 +47,20 @@
           </p>
         </div>
       </div>
-      @if (e.written) {
+      @if (e.written || e.objective) {
         <div class="rule">
           <mj-i n="pdf" />
           <div>
-            <h4>上传主观题答题纸</h4>
+            <h4>{{ e.objective ? '在线答题卡与整卷 PDF' : '上传主观题答题纸' }}</h4>
+            @if (e.objective) {
+              <p>
+                默认按在线答题卡计分。客观题写在纸上时，请选择「整卷
+                PDF」并上传所有页面。在线选择和纸上作答不会合并。
+              </p>
+            }
             <p>
-              请标明题号，将所有页合并成一个未加密的 PDF，最多 50 页、20 MB。答题纸会交由配置的 AI
-              服务阅卷，并由教师复核，请勿填写无关个人信息。
+              上传时请标明原卷题号和小问号，将所有页合并成一个未加密的 PDF，最多 50 页、20
+              MB。答题纸会交由配置的 AI 服务阅卷，并由教师复核，请勿填写无关个人信息。
             </p>
           </div>
         </div>

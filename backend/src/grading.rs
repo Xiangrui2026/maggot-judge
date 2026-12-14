@@ -38,6 +38,7 @@ struct Judgement {
 pub struct Scan {
     pub answers: Answers,
     pub warning: Option<String>,
+    pub record: Value,
 }
 fn typed<T: DeserializeOwned>(v: Value, msg: &str) -> Result<T> {
     serde_json::from_value(v).map_err(|_| Error::batch(msg))
@@ -65,7 +66,7 @@ fn grading_text(q: &Question) -> std::borrow::Cow<'_, str> {
 }
 fn reference(q: &Question) -> Value {
     // The key and teacher-only review notes have no place in the locating stage.
-    json!({"title":grading_text(q).chars().take(110).collect::<String>(),"kind":q.kind,"choices":q.options.len()})
+    json!({"source_no":q.source_no,"title":grading_text(q).chars().take(110).collect::<String>(),"kind":q.kind,"choices":q.options.len()})
 }
 impl Resumable for Run<'_> {
     fn checkpoint(&self) -> Checkpoint<'_> {
@@ -86,7 +87,7 @@ impl<'a> Run<'a> {
         pages: &Pages,
     ) -> Result<Self> {
         let mut digest = Sha256::new();
-        digest.update(b"grading-v1");
+        digest.update(b"grading-v2-paper-evidence");
         digest.update(serde_json::to_vec(qs).map_err(|_| Error::bad("读取题目失败"))?);
         for p in pages {
             digest.update((p.len() as u64).to_le_bytes());

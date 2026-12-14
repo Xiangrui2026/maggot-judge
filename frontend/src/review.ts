@@ -1,7 +1,7 @@
 import { describePulse } from './stream';
 import { RichView } from './rich-view';
 import { RichEdit } from './rich-edit';
-import { Component, inject, ChangeDetectorRef } from '@angular/core';
+import { Component, inject, ChangeDetectorRef, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink, Router } from '@angular/router';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -15,6 +15,7 @@ import {
   Attempt,
   Icon,
   PdfViewer,
+  paperLinks,
   Marks,
   letter,
   select,
@@ -50,6 +51,36 @@ export class Review {
   path = '/attempts/' + this.route.snapshot.params['id'] + '/review';
   a?: Attempt;
   stamp = stamp;
+  links = paperLinks([]);
+  scanConfirmed = false;
+  scanLabels = {
+    read: '已识别',
+    blank: '空白',
+    conflict: '多处冲突',
+    missing: '未定位',
+    unclear: '识别不清',
+  };
+  @ViewChild('paperView') paperView?: PdfViewer;
+  get needsConfirmation() {
+    const a = this.a;
+    return (
+      !!a &&
+      a.state !== 'graded' &&
+      !!a.paperAnswers &&
+      a.questions.some((q) => q.kind !== 'written') &&
+      (!!a.scanWarning || a.objective == null)
+    );
+  }
+  jump(n: number) {
+    const block = document.getElementById('review-' + n);
+    block?.focus({ preventScroll: true });
+    block?.scrollIntoView({ block: 'start' });
+  }
+  async showPage(p: number) {
+    await this.paperView?.show(p);
+    if (window.innerWidth < 1000)
+      document.getElementById('paper-preview')?.scrollIntoView({ block: 'start' });
+  }
   calc?: Calculation;
   token = '';
   calculating = '';
@@ -83,6 +114,7 @@ export class Review {
         );
       }
       this.a = a;
+      this.links = paperLinks(a.questions);
       this.calc = a.calculation;
       if (a.rules && !this.calc) this.schedule();
     } catch (e) {
@@ -108,9 +140,16 @@ export class Review {
     );
   }
   get payload() {
-    return { answers: this.a!.answers, marks: this.marks, version: this.a!.version, token: this.token };
+    return {
+      scanConfirmed: this.scanConfirmed,
+      answers: this.a!.answers,
+      marks: this.marks,
+      version: this.a!.version,
+      token: this.token,
+    };
   }
   schedule() {
+    this.scanConfirmed = false;
     this.edited++;
     this.previewRequest?.abort();
     this.calculating = '';

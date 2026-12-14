@@ -113,7 +113,9 @@
         @for (row of missedOnly ? missed : report; track row.number) {
           <article class="report" [id]="'analysis-' + row.number" tabindex="-1">
             <div class="row between wrap">
-              <b>第 {{ row.number }} 题 · {{ kinds[row.question.kind] }}</b
+              <b
+                >第 {{ row.number }} 题 · {{ kinds[row.question.kind]
+                }}{{ row.question.source_no ? ' · 原卷 ' + row.question.source_no : '' }}</b
               ><span
                 class="badge"
                 [attr.data-status]="row.points === row.question.points ? '已出分' : '待复核'"
@@ -123,6 +125,8 @@
             <mj-view
               class="stem"
               [value]="row.question.text"
+              [links]="links"
+              (go)="openPart($event)"
               [figures]="row.question.figures"
               [exam]="s.exam.id"
             />

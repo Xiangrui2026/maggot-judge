@@ -78,13 +78,38 @@ export class Editor {
       this.api.fail(e);
     }
   }
-  add(item?: Question, source = '') {
+  relabel(q: Question, label: string) {
+    const old = q.source_no;
+    const next = label.trim();
+    if (
+      old &&
+      next &&
+      old !== next &&
+      q.kind !== 'written' &&
+      this.questions.filter((it) => it.source_no === old).length === 1
+    ) {
+      for (const parent of this.questions)
+        if (parent.kind === 'written')
+          parent.text = parent.text.replaceAll('【客观题 ' + old + '】', '【客观题 ' + next + '】');
+    }
+    q.source_no = next;
+  }
+  linked(q: Question) {
+    return this.questions.flatMap((item, i) =>
+      item.kind !== 'written' && item.source_no && q.text.includes('【客观题 ' + item.source_no + '】')
+        ? [i]
+        : []
+    );
+  }
+  add(item?: Question, source = '', parts: Question[] = []) {
     if (item) {
-      const copied = structuredClone(item);
-      copied.page = undefined;
-      copied.key_pages = [];
-      copied.figures?.forEach((f) => (f.origin = source));
-      this.questions.push(copied);
+      for (const origin of [item, ...parts]) {
+        const copied = structuredClone(origin);
+        copied.page = undefined;
+        copied.key_pages = [];
+        copied.figures?.forEach((f) => (f.origin = source));
+        this.questions.push(copied);
+      }
     } else
       this.questions.push({
         kind: 'single',

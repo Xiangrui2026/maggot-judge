@@ -34,6 +34,18 @@
       <div class="row between wrap">
         <div class="row wrap">
           <b>第 {{ i + 1 }} 题</b>
+          <label class="row small"
+            >原卷题号<input
+              class="printed-input"
+              nz-input
+              #printed
+              [value]="q.source_no || ''"
+              (change)="relabel(q, printed.value)"
+              [disabled]="locked"
+              [attr.aria-label]="'第 ' + (i + 1) + ' 题原卷题号'"
+              placeholder="如 4(2)"
+              maxlength="40"
+          /></label>
           @if (q.uncertain) {
             <span class="warn">待核对</span>
           }
@@ -118,6 +130,16 @@
                 </button>
               }
             </div>
+          }
+        </div>
+      }
+      @if (q.kind === 'written' && q.text.includes('【客观题 ')) {
+        <div class="scan-evidence row wrap">
+          <span>已拆出单独计分，当前分值只含主观部分。</span>
+          @for (k of linked(q); track k) {
+            <button class="textbtn" (click)="jump(k)">
+              原卷 {{ questions[k].source_no }} · 第 {{ k + 1 }} 题 {{ questions[k].points }} 分 →
+            </button>
           }
         </div>
       }
@@ -248,15 +270,15 @@
 <nz-modal [(nzVisible)]="bank" [nzFooter]="null" nzTitle="选择主观题" (nzOnCancel)="bank = false"
   ><ng-container *nzModalContent>
     <input nz-input [(ngModel)]="term" placeholder="搜索题干或考试名称" />
-    <p class="hint">复用题目只会更新在线试题，请确保与原卷一致。</p>
+    <p class="hint">复用会一并添加已关联的客观小问。仅更新在线试题，请确保与原卷题号和分值一致。</p>
     @for (b of filtered; track $index) {
       <div class="note">
         <b>{{ b.title }} · 第 {{ b.number }} 题</b
         ><mj-view [value]="b.question.text" [figures]="b.question.figures" [exam]="b.exam" /><button
           nz-button
-          (click)="add(b.question, b.exam)"
+          (click)="add(b.question, b.exam, b.linked)"
         >
-          添加到试卷
+          添加到试卷{{ b.linked?.length ? '（含 ' + b.linked?.length + ' 道客观小问）' : '' }}
         </button>
       </div>
     } @empty {
