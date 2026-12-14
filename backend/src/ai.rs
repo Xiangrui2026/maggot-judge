@@ -15,6 +15,7 @@ pub trait Calculator: Send + Sync {
 pub type Pages = [Vec<u8>];
 #[derive(Clone, Copy)]
 pub struct AnalysisInput<'a> {
+    pub catalog: &'a printed::Catalog,
     pub paper: &'a Pages,
     pub key: &'a Pages,
     pub scoring: &'a str,
@@ -168,6 +169,7 @@ fn parse_plain(input: Value) -> Result<Questions> {
             // Only the validated page matching plan can assign teacher navigation.
             if let Some(obj) = item.as_object_mut() {
                 obj.remove("key_pages");
+                obj.remove("key_check");
                 if let Some(no) = obj.get_mut("source_no") {
                     let cleaned = match &*no {
                         Value::Null => String::new(),
@@ -178,8 +180,12 @@ fn parse_plain(input: Value) -> Result<Questions> {
                     *no = json!(cleaned);
                 }
             }
-            serde_json::from_value::<Question>(item)
-                .map_err(|_| issue("模型返回的题目格式有误，请核对页码、漏选分与评分说明"))
+            let mut q = serde_json::from_value::<Question>(item)
+                .map_err(|_| issue("模型返回的题目格式有误，请核对页码、漏选分与评分说明"))?;
+            if q.needs_answer() {
+                q.flag_key(KeyCheck::Missing);
+            }
+            Ok(q)
         })
         .collect()
 }

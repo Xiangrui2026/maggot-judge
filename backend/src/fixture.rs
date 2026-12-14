@@ -94,7 +94,7 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
         papers::images,
     };
     let [model, reader, grader, calculator] = models;
-    let (paper, words) = crate::papers::render(s, &illustrated(), true).await?;
+    let (paper, words) = crate::papers::render(s, &illustrated()).await?;
     let layout = crate::layout::detect(&paper, &words)?;
     check(layout.regions.len() >= 3, "原卷版面检测失败")?;
     let key = images(
@@ -126,6 +126,7 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
     sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES('sheet','exam','test','test',1,'queued',1,2)").execute(&pool).await?;
     let agent = crate::agent::Run::isolated(&pool, "exam").await?;
     let input = crate::ai::AnalysisInput {
+        catalog: &Default::default(),
         paper: &paper,
         key: &key,
         scoring: "第 1 题 2 分，第 2 题 5 分",
@@ -221,6 +222,7 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
     .await?;
     let mixed = model
         .analyze(crate::ai::AnalysisInput {
+            catalog: &Default::default(),
             paper: &paper,
             key: &key,
             layout: &Default::default(),

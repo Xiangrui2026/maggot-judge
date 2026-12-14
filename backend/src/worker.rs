@@ -184,12 +184,12 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     let run = agent::Run::start(s, &e, j.seq, &raw, &key_raw, system).await?;
     run.progress("render", "读取试卷、识别文字和图形区域", 0, 1)
         .await?;
-    let (paper, tsv) = papers::render(s, &raw, true)
+    let (paper, tsv) = papers::render(s, &raw)
         .await
         .map_err(|e| e.context("试卷 PDF"))?;
 
-    let (paper, layout) = tokio::task::spawn_blocking(move || {
-        layout::detect(&paper, &tsv).map(|layout| (paper, layout))
+    let (paper, layout, tsv) = tokio::task::spawn_blocking(move || {
+        layout::detect(&paper, &tsv).map(|layout| (paper, layout, tsv))
     })
     .await
     .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
@@ -198,11 +198,18 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
         drop(key_raw);
         saved
     } else {
-        let key = papers::images(s, &key_raw)
+        let (key, key_tsv) = papers::answer_key(s, &key_raw)
             .await
             .map_err(|e| e.context("答案 PDF"))?;
         drop(key_raw);
+        let page_counts = (paper.len(), key.len());
+        let catalog = tokio::task::spawn_blocking(move || {
+            printed::Catalog::detect(&tsv, &key_tsv, page_counts)
+        })
+        .await
+        .map_err(|_| Error::unavailable("核对印刷题号时中断"))?;
         let input = ai::AnalysisInput {
+            catalog: &catalog,
             paper: &paper,
             key: &key,
             scoring: &e.settings.scoring,
@@ -272,6 +279,9 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     } else {
         "published"
     };
+    if state == "published" {
+        validate_publication(&qs)?
+    }
     let mut tx = write(s).await?;
     if j.previous_draft.is_some() {
         sqlx::query("UPDATE OR REPLACE documents SET slot=substr(slot,5) WHERE exam=? AND slot IN ('new-paper','new-key')")

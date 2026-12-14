@@ -1682,6 +1682,17 @@ details[open] > summary {
   .editor-footer > span:first-child {
     flex-basis: 100%;
   }
+  .editor-footer:has(.key-jump) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+    gap: 6px;
+  }
+  .editor-footer .key-jump {
+    padding-inline: 4px;
+  }
+  .editor-footer .key-jump mj-i {
+    display: none;
+  }
   .batch-row {
     grid-template-columns: 1fr 1fr 26px;
     gap: 5px;
@@ -2660,6 +2671,29 @@ mj-rich {
   padding: 0 8px;
   font-weight: 600;
   cursor: pointer;
+}
+.key-reminder,
+.key-evidence,
+.editor-footer .key-jump {
+  color: #984313;
+}
+.key-reminder {
+  margin-top: 6px;
+}
+.proof-jumps button.key-check,
+.editor-footer .key-jump {
+  border-color: #e7a36d;
+  background: #fff2e6;
+}
+.key-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  background: #fff5e9;
+  border: 1px solid #ffd3aa;
+  border-radius: 10px;
+  padding: 12px 15px;
+  line-height: 1.6;
 }
 .proof-jumps button:is(:hover, [aria-pressed='true']) {
   border-color: #ae670e;

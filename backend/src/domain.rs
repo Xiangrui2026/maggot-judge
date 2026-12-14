@@ -125,8 +125,18 @@ pub enum Kind {
     Bool,
     Written,
 }
+/// A draft may contain a model suggestion even when the source has no solution.
+/// This flag is teacher-only and remains until the teacher verifies the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyCheck {
+    Missing,
+    Conflict,
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Question {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_check: Option<KeyCheck>,
     /// Original printed number (including subquestion). Never the answer key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_no: String,
@@ -173,6 +183,17 @@ pub(crate) fn valid_points(v: f64) -> bool {
     (0.0..=10000.0).contains(&v) && (v - units(cents(v))).abs() < 1e-8
 }
 impl Question {
+    pub fn flag_key(&mut self, reason: KeyCheck) {
+        self.uncertain = true;
+        self.key_check = Some(reason);
+    }
+    pub fn needs_answer(&self) -> bool {
+        if self.written() {
+            self.rubric.trim().is_empty()
+        } else {
+            self.correct.is_empty()
+        }
+    }
     pub fn written(&self) -> bool {
         self.kind == Kind::Written
     }
@@ -210,11 +231,12 @@ impl Question {
             self.page.is_none_or(|p| (1..=50).contains(&p)),
             "试卷页码超出范围",
         )?;
+        let pending = self.uncertain && self.key_check == Some(KeyCheck::Missing);
         if self.written() {
             check(
                 self.options.is_empty()
                     && self.correct.is_empty()
-                    && !self.rubric.trim().is_empty(),
+                    && (pending || !self.rubric.trim().is_empty()),
                 "主观题请填写参考答案和评分标准，并清空选项",
             )
         } else {
@@ -231,7 +253,7 @@ impl Question {
                 "判断题 A 为正确，B 为错误",
             )?;
             check(
-                !self.correct.is_empty() && self.selection(&self.correct),
+                (pending || !self.correct.is_empty()) && self.selection(&self.correct),
                 "请检查正确答案与题型、选项是否匹配",
             )
         }
@@ -256,6 +278,22 @@ pub fn validate_questions(q: &[Question]) -> Result<()> {
     check(
         serde_json::to_vec(q).unwrap().len() <= 1_500_000,
         "试题内容过长，请缩短题干或评分说明",
+    )
+}
+pub fn validate_publication(qs: &[Question]) -> Result<()> {
+    validate_questions(qs)?;
+    let pending = qs
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| q.key_check.is_some() && q.uncertain || q.needs_answer())
+        .map(|(i, _)| (i + 1).to_string())
+        .collect::<Vec<_>>();
+    check(
+        pending.is_empty(),
+        &format!(
+            "第 {} 题缺少已核实的答案，请确认选项或评分标准并标为已核对后再发布。",
+            pending.join("、")
+        ),
     )
 }
 pub fn objective(q: &[Question], answers: &Answers) -> Result<i64> {

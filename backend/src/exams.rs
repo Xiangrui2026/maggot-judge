@@ -199,7 +199,7 @@ pub async fn save(
             set_questions(&mut tx, &id, qs).await?
         }
         if v.publish {
-            validate_questions(&questions(&mut tx, &id).await?)?
+            validate_publication(&questions(&mut tx, &id).await?)?
         }
     }
     if v.publish {

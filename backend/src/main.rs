@@ -17,6 +17,7 @@ mod layout;
 mod origins;
 mod papers;
 mod placement;
+mod printed;
 mod progress;
 mod prompts;
 mod stream;

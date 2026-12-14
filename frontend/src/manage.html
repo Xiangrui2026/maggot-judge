@@ -284,6 +284,11 @@
             {{ tab === 1 ? '重新解析' : '查看解析设置' }}
           </button>
         } @else {
+          @if (uncheckedKeys.length) {
+            <button nz-button class="key-jump" (click)="checkNextKey()">
+              <mj-i n="alert" [size]="15" /> 核实答案（{{ uncheckedKeys.length }}）
+            </button>
+          }
           @if (!live) {
             <button nz-button [nzLoading]="busy" (click)="save(false)">保存草稿</button>
           }
@@ -291,6 +296,7 @@
             nz-button
             nzType="primary"
             [nzLoading]="busy"
+            [disabled]="!!uncheckedKeys.length"
             (click)="live ? save(true) : (action = 'publish')"
           >
             {{ live ? '保存修改' : '发布考试' }}

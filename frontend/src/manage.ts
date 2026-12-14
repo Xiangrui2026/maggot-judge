@@ -2,7 +2,7 @@ import { describePulse } from './stream';
 import { RichEdit } from './rich-edit';
 import { NzQRCodeModule } from 'ng-zorro-antd/qr-code';
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, inject, NgZone, ChangeDetectorRef, OnDestroy } from '@angular/core';
+import { Component, inject, NgZone, ChangeDetectorRef, OnDestroy, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink, ActivatedRoute } from '@angular/router';
 import { NzAlertModule } from 'ng-zorro-antd/alert';
@@ -163,6 +163,18 @@ export class Manage implements OnDestroy {
         !!this.files.paper ||
         !!this.files.key)
     );
+  }
+  private editor = viewChild(Editor);
+  get uncheckedKeys() {
+    return this.locked
+      ? []
+      : (this.exam?.questions || []).flatMap((q, i) => (q.key_check && q.uncertain ? [i] : []));
+  }
+  checkNextKey() {
+    const index = this.uncheckedKeys[0];
+    if (index === undefined) return;
+    this.tab = 0;
+    requestAnimationFrame(() => this.editor()?.jump(index));
   }
   get locked() {
     return !!this.exam?.attempts.length;
@@ -383,6 +395,10 @@ export class Manage implements OnDestroy {
     }
   }
   async save(publish: boolean) {
+    if (publish && this.uncheckedKeys.length) {
+      this.checkNextKey();
+      return;
+    }
     if (this.needsAnalysis) {
       this.tab = 1;
       this.api.fail(new Error('已改动材料或识别提示，请先按当前设置重新解析。'));

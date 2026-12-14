@@ -226,6 +226,7 @@ export interface Question {
   rubric: string;
   page?: number;
   key_pages?: number[];
+  key_check?: 'missing' | 'conflict';
   uncertain?: boolean;
 }
 export interface AnalysisProgress {

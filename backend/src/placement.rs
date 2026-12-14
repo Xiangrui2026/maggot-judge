@@ -141,7 +141,7 @@ fn slots(qs: &mut [Question]) -> Vec<Slot> {
         let old = std::mem::take(&mut q.figures);
         if q.notice.contains(OLD_HINT) {
             q.notice = q.notice.replace(OLD_HINT, "").trim().to_owned();
-            if q.notice.is_empty() {
+            if q.notice.is_empty() && q.key_check.is_none() {
                 q.uncertain = false
             }
         }
@@ -724,6 +724,19 @@ impl Verifier<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rechecking_pictures_cannot_confirm_a_missing_answer() {
+        let mut qs: Questions = serde_json::from_value(json!([{
+            "kind":"single","text":"原题","points":2,"options":["X","Y"],"correct":["A"],
+            "notice":OLD_HINT,"key_check":"missing","uncertain":true
+        }]))
+        .unwrap();
+        slots(&mut qs);
+        assert!(qs[0].notice.is_empty());
+        assert!(qs[0].uncertain);
+        assert!(crate::domain::validate_publication(&qs).is_err());
+    }
 
     #[test]
     fn html_paragraphs_and_table_or_formula_are_indivisible() {

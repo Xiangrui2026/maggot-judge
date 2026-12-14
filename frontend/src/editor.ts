@@ -45,12 +45,18 @@ export class Editor {
   get pending() {
     return this.questions.flatMap((q, i) => (q.uncertain ? [i] : []));
   }
+  get pendingKeys() {
+    return this.pending.filter((i) => this.questions[i].key_check);
+  }
+  needsAnswer(q: Question) {
+    return q.kind === 'written' ? !q.rubric.trim() : !q.correct.length;
+  }
   get imageCount() {
     return this.questions.reduce((n, q) => n + (q.figures?.length || 0), 0);
   }
   jump(i: number) {
     this.comparing = this.questions[i];
-    this.source = 'paper';
+    this.source = this.comparing?.key_check && this.comparing.key_pages?.length ? 'key' : 'paper';
     requestAnimationFrame(() => {
       const card = document.getElementById('edit-q-' + (i + 1));
       card?.focus({ preventScroll: true });
@@ -63,7 +69,7 @@ export class Editor {
   }
   compare(q: Question) {
     this.comparing = this.comparing === q ? undefined : q;
-    this.source = 'paper';
+    this.source = q.key_check && q.key_pages?.length ? 'key' : 'paper';
   }
   get filtered() {
     return this.items.filter((b) =>
@@ -125,10 +131,12 @@ export class Editor {
   removeOption(q: Question) {
     q.options.pop();
     q.correct = [];
+    if (q.key_check) q.uncertain = true;
     compactFigures(q);
   }
   change(q: Question, kind: Kind) {
     q.kind = kind;
+    if (q.key_check) q.uncertain = true;
     q.correct = [];
     q.partial = 0;
     q.options =
@@ -142,6 +150,7 @@ export class Editor {
     compactFigures(q);
   }
   toggle(q: Question, l: string) {
+    if (q.key_check) q.uncertain = true;
     q.correct = q.correct.includes(l)
       ? q.correct.filter((k) => k !== l)
       : q.kind === 'multi'

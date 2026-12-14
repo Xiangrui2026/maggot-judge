@@ -517,6 +517,7 @@ async fn prompts_are_admin_only_and_frozen_at_submission() {
         .unwrap();
     assert_eq!(system, r["value"]);
     let (sys, user) = ai::AnalysisInput {
+        catalog: &Default::default(),
         system: &system,
         scoring: "每题两分",
         note: cfg["parse_note"].as_str().unwrap(),
@@ -588,9 +589,7 @@ async fn compatible_keys_cannot_be_redirected_or_reused_by_another_endpoint() {
 #[tokio::test]
 async fn vector_art_table_and_missing_figure_recovery() {
     let t = Suite::new().await;
-    let (images, words) = papers::render(&t.s, &fixture::illustrated(), true)
-        .await
-        .unwrap();
+    let (images, words) = papers::render(&t.s, &fixture::illustrated()).await.unwrap();
     let layout = layout::detect(&images, &words).unwrap();
     assert_eq!(layout.regions.len(), 3, "{layout:?}");
     assert!(layout.scans.is_empty());
@@ -816,9 +815,7 @@ async fn duplicates_isolate_students_and_failed_reanalysis_keeps_previous_draft(
 async fn embedded_color_picture_and_image_only_scan_are_preserved() {
     let t = Suite::new().await;
     for scan in [false, true] {
-        let (pages, words) = papers::render(&t.s, &fixture::bitmap(scan), true)
-            .await
-            .unwrap();
+        let (pages, words) = papers::render(&t.s, &fixture::bitmap(scan)).await.unwrap();
         let layout = layout::detect(&pages, &words).unwrap();
         let mut qs:Questions=serde_json::from_value(json!([{"text":"1. Colors","kind":"written","page":1,"points":3,"rubric":"blue and orange"}])).unwrap();
         layout::reconcile(&mut qs, &layout, 1).unwrap();
@@ -933,6 +930,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
     let key = (1u8..=18).map(|n| vec![n]).collect::<Vec<_>>();
     let layout = layout::Layout::default();
     let input = ai::AnalysisInput {
+        catalog: &Default::default(),
         system: "测试",
         note: "跨页",
         scoring: "每题十分",
@@ -1007,9 +1005,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
 #[tokio::test]
 async fn dense_paper_preserves_144_distinct_graphs_on_their_physical_pages() {
     let t = Suite::new().await;
-    let (pages, words) = papers::render(&t.s, &fixture::dense(9), true)
-        .await
-        .unwrap();
+    let (pages, words) = papers::render(&t.s, &fixture::dense(9)).await.unwrap();
     assert_eq!(pages.len(), 9);
     let layout = layout::detect(&pages, &words).unwrap();
     assert!(layout.scans.is_empty());
@@ -1101,7 +1097,7 @@ async fn verified_placements_are_in_context_and_do_not_leak_keys() {
         .await
         .unwrap();
     let raw = fixture::illustrated();
-    let (pages, words) = papers::render(&t.s, &raw, true).await.unwrap();
+    let (pages, words) = papers::render(&t.s, &raw).await.unwrap();
     let layout = layout::detect(&pages, &words).unwrap();
     let model = LayoutJudge(AtomicUsize::new(0));
     let run = agent::Run::start(&t.s, &exam, 108, &raw, b"key", "visual")
@@ -1191,3 +1187,29 @@ async fn realign_only_on_own_unpublished_copy_preserves_other_material() {
 }
 mod live_grading;
 mod offline;
+#[tokio::test]
+async fn manual_key_check_is_required_for_a_draft_with_a_suggested_answer() {
+    let t = Suite::new().await;
+    let original = t.published(false, true).await;
+    let copy = t
+        .post("teacher", &format!("{original}/duplicate"), json!({}))
+        .await;
+    let path = format!("exams/{}", copy["id"].as_str().unwrap());
+    let mut draft = t.get("teacher", &format!("{path}/manage")).await;
+    let q = &mut draft["questions"][0];
+    q["key_check"] = json!("missing");
+    q["uncertain"] = json!(true);
+    let mut changes = json!({"settings":draft["settings"],"questions":draft["questions"],"version":draft["version"],"publish":false});
+    t.call("teacher", "PUT", &path, changes.clone(), 200).await;
+    t.call("student", "GET", &path, Value::Null, 404).await;
+    let current = t.get("teacher", &format!("{path}/manage")).await;
+    changes["version"] = current["version"].clone();
+    changes["publish"] = json!(true);
+    t.call("teacher", "PUT", &path, changes.clone(), 422).await;
+    let mut without = changes.clone();
+    without["questions"] = Value::Null;
+    t.call("teacher", "PUT", &path, without, 422).await;
+    changes["questions"][0]["uncertain"] = json!(false);
+    t.call("teacher", "PUT", &path, changes, 200).await;
+    t.get("student", &path).await;
+}

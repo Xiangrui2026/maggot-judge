@@ -927,3 +927,98 @@ test('embedded objective links and student whole-paper OCR keep the actual mark 
   await width(student);
   await student.close();
 });
+test('teacher can save an incomplete key and must verify suggestions before publication', async ({
+  page,
+}) => {
+  await login(page, 'teacher');
+  const now = Math.floor(Date.now() / 1000);
+  const exam = {
+    id: 'missing',
+    author: 'teacher',
+    created: now - 300,
+    version: 3,
+    state: 'draft',
+    pageCount: 1,
+    attempts: [],
+    paper: '模拟卷',
+    key: '参考答案',
+    settings: {
+      title: '带缺省答案的模拟卷',
+      description: '',
+      invites: [],
+      opens: now - 360,
+      closes: now + 3600,
+      minutes: 30,
+      scoring: '每题 2 分',
+      parse_note: '',
+      rules: '',
+      private: false,
+    },
+    questions: [1, 2].map((n) => ({
+      source_no: String(n),
+      page: 1,
+      key_pages: [1],
+      kind: 'single',
+      uncertain: true,
+      key_check: n === 1 ? 'missing' : 'conflict',
+      text: n + '. 请选择符合题意的一项。',
+      options: ['选项一', '选项二'],
+      correct: n === 1 ? [] : ['B'],
+      points: 2,
+      rubric: '教师请核对试题解析。',
+      figures: [],
+    })),
+    now,
+  };
+  await page.route('**/api/exams/missing/manage', (r) => r.fulfill({ json: exam }));
+  await page.route('**/api/exams/missing', (r) => {
+    const body = r.request().postDataJSON();
+    expect(body.publish).toBe(false);
+    exam.questions = body.questions;
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/api/exams/missing/files/*', (r) =>
+    r.fulfill({ contentType: 'application/pdf', body: pdf('key.pdf', true).buffer })
+  );
+  await page.goto('/manage/missing');
+  const publish = page.locator('.editor-footer').getByRole('button', { name: '发布考试' });
+  const jump = page.locator('.key-jump');
+  await expect(publish).toBeDisabled();
+  await expect(jump).toContainText('核实答案（2）');
+  await jump.click();
+  const first = page.locator('#edit-q-1');
+  await expect(first.locator('.proof-original canvas')).toBeVisible();
+  await expect(first.locator('.proof-original')).toContainText('对应第 1 页');
+  await expect(first.locator('.key-evidence')).toContainText('未找到参考答案');
+  const confirm = first.getByRole('button', { name: '我已核实答案' });
+  await expect(confirm).toBeDisabled();
+  await page.getByRole('button', { name: '保存草稿' }).click();
+  await expect(page.getByText('草稿已保存')).toBeVisible();
+  await page.reload();
+  await expect(publish).toBeDisabled();
+  await first.getByRole('button', { name: '正确答案 A' }).click();
+  await confirm.click();
+  await expect(jump).toContainText('核实答案（1）');
+  await jump.click();
+  const second = page.locator('#edit-q-2');
+  await expect(second.locator('.proof-original canvas')).toBeVisible();
+  await expect(second.locator('.key-evidence')).toContainText('识别结果与参考答案不一致');
+  await page.screenshot({ path: test.info().outputPath('key-check.png'), animations: 'disabled' });
+  await page.setViewportSize({ width: 320, height: 760 });
+  await jump.click();
+  await expect(second).toBeInViewport();
+  await expect(page.locator('.editor-footer')).toHaveCSS('display', 'grid');
+  expect((await page.locator('.editor-footer').boundingBox())!.height).toBeLessThan(110);
+  await width(page);
+  await page.screenshot({ path: test.info().outputPath('key-check-mobile.png'), animations: 'disabled' });
+  await second.getByRole('button', { name: '我已核实答案' }).click();
+  await expect(publish).toBeEnabled();
+  await second.getByRole('button', { name: '正确答案 A' }).click();
+  await expect(publish).toBeDisabled();
+  await second.getByRole('button', { name: '我已核实答案' }).click();
+  await page.getByRole('button', { name: '保存草稿' }).click();
+  await expect(page.getByText('草稿已保存')).toBeVisible();
+  await page.reload();
+  await expect(publish).toBeEnabled();
+  await expect(second.getByRole('button', { name: '正确答案 A' })).toHaveAttribute('aria-pressed', 'true');
+});

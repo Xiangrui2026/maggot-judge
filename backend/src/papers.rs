@@ -170,15 +170,26 @@ pub async fn validate(s: &App, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub async fn images(s: &App, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-    Ok(render(s, bytes, false).await?.0)
+    Ok(render_mode(s, bytes, RenderMode::Sheet).await?.0)
+}
+enum RenderMode {
+    Sheet,
+    Key,
+    Paper,
+}
+pub async fn answer_key(s: &App, bytes: &[u8]) -> Result<(Vec<Vec<u8>>, String)> {
+    render_mode(s, bytes, RenderMode::Key).await
 }
 // TSV provides word rectangles only for local layout detection. Its raw text is
 // never sent to another service, and missing text on scanned sheets is normal.
-pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>, String)> {
+pub async fn render(s: &App, bytes: &[u8]) -> Result<(Vec<Vec<u8>>, String)> {
+    render_mode(s, bytes, RenderMode::Paper).await
+}
+async fn render_mode(s: &App, bytes: &[u8], mode: RenderMode) -> Result<(Vec<Vec<u8>>, String)> {
     let _permit = s.rendering.acquire().await.unwrap();
     let (dir, n) = files(bytes).await?;
     let path = dir.path().join("words.tsv");
-    let mut words = if layout
+    let mut words = if !matches!(mode, RenderMode::Sheet)
         && run(
             "pdftotext",
             &["-tsv", "-enc", "UTF-8", "doc.pdf", "words.tsv"],
@@ -197,7 +208,7 @@ pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>
     };
     // Embedded bitmaps are useful coordinate hints only. Read geometry, never
     // act on external links or keep the XML/embedded image data.
-    if layout
+    if matches!(mode, RenderMode::Paper)
         && run(
             "pdftohtml",
             &[

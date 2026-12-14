@@ -212,7 +212,7 @@ impl<'a> Run<'a> {
                 .await?;
         let mut hash = Sha256::new();
         for part in [
-            b"agent-v4-mixed".as_slice(),
+            b"agent-v5-printed-pair".as_slice(),
             raw,
             answers,
             system.as_bytes(),
@@ -264,7 +264,8 @@ impl<'a> Run<'a> {
             .map(Vec::len)
             .sum();
         if let Some(agent) = model.planner()
-            && (total > 4
+            && (!input.catalog.sections().is_empty()
+                || total > 4
                 || bytes > 5 * 1024 * 1024
                 || input.layout.regions.len() > 14
                 || self.load::<bool>("split-once").await?.is_some())
@@ -339,6 +340,23 @@ impl<'a> Run<'a> {
         }
         self.progress("match", "核对题号顺序，匹配每题所在的试卷和答案页", 0, 1)
             .await?;
+        let sections = input.catalog.sections();
+        if !sections.is_empty() {
+            let items = sections
+                .iter()
+                .enumerate()
+                .map(|(i, section)| Topic {
+                    label: format!("第{}题", i + 1),
+                    paper: section.paper.clone(),
+                    key: section.key.clone(),
+                    uncertain: false,
+                    objective_parts: vec![],
+                })
+                .collect();
+            let topics = planned(items, paper, key)?;
+            self.save("plan", &topics).await?;
+            return Ok(topics);
+        }
         let rule = r#"根据两份目录规划试题提取。只输出 JSON {"items":[{"label":"第1题，简短主题","paper":[1,2],"key":[1,2,3],"uncertain":false}]}。每项是一道可以独立评分的试题，label 唯一且保留原题号，严格按原卷顺序。纯客观题每道单选、多选、判断题独立成项。一道大题既有主观又有独立客观小问时，整道大题只计划一项，在该项额外填写 "objective_parts":["4(1)","4(3)"] 列出其中客观小问的完整编号，提取时再将它们拆分，不要重复计划。主观题按教师分值的独立计分单位分组，默认同一大题的主观小问放在同一项。共享材料页放进所有使用者的 paper。两种页码各自从 1 开始，用数组列出实际涉及的所有物理页，包括跨页续文。覆盖每张非空试题页、对应解答及必要说明页。仅关联相关页面，避免将整本答案关联到每题。答案无法对应时 key 为空数组，标记 uncertain，不得补造题目或答案。"#;
         let args =
             json!({"paper":paper,"key":key,"teacher_note":input.note,"scoring":input.scoring});
@@ -457,8 +475,13 @@ impl Run<'_> {
             .chain(x.input.layout.regions.iter())
             .filter(|r| p.contains(&(r.page as usize)))
             .collect::<Vec<_>>();
-        let data = json!({"targets":topics,"scoring_markdown":x.input.scoring,"teacher_note":x.input.note,"paper_pages":p,"answer_pages":k,
+        let mut data = json!({"targets":topics,"scoring_markdown":x.input.scoring,"teacher_note":x.input.note,"paper_pages":p,"answer_pages":k,
           "paper_fragments":paper_notes,"answer_fragments":answer_notes,"layout_hints":hints});
+        if let Some(sections) = x.input.catalog.sections().get(start..end) {
+            data["printed"]=Value::Array(sections.iter().enumerate().map(|(i,s)|
+                json!({"source_no":(start+i+1).to_string(),"choices":s.options(),"missing_key":s.missing()})
+            ).collect());
+        }
         let mut pics = vec![];
         let plabel = format!("试卷原页 {}，依次为", page_range(&p));
         let klabel = format!("答案原页 {}，禁止取图，依次为", page_range(&k));
@@ -480,7 +503,21 @@ impl Run<'_> {
                 qs.len()
             )));
         }
-        for (group, t) in qs.iter_mut().zip(topics) {
+        for (index, (group, t)) in qs.iter_mut().zip(topics).enumerate() {
+            if let Some(section) = x.input.catalog.sections().get(start + index) {
+                if !reduce
+                    && (section.mismatch(&group[0])
+                        || group.len() == 1
+                            && section
+                                .options()
+                                .is_some_and(|c| c != group[0].options.len()))
+                {
+                    return Err(Error::batch(
+                        "原卷题干或选项与解析结果不同，请核对原件与题号",
+                    ));
+                }
+                section.verify(start + index + 1, group);
+            }
             if group.len() - 1 < t.objective_parts.len() && group[0].written() {
                 mark(
                     &mut group[0],

@@ -10,11 +10,18 @@
           选题号对照原件，核对后请保存草稿</span
         >
       </div>
+      @if (pendingKeys.length) {
+        <div class="key-reminder">
+          其中 {{ pendingKeys.length }} 题缺少可靠答案。请逐题核实后再发布，途中可保存草稿。
+        </div>
+      }
       <div class="row wrap proof-jumps">
         @for (i of pending; track i) {
           <button
             type="button"
             [attr.aria-label]="'核对第 ' + (i + 1) + ' 题'"
+            [class.key-check]="!!questions[i].key_check"
+            [attr.title]="questions[i].key_check ? '需要核实答案' : '需要核对题目'"
             (click)="jump(i)"
             [attr.aria-pressed]="comparing === questions[i]"
           >
@@ -116,8 +123,13 @@
           @if (!locked) {
             <div class="row wrap">
               @if (q.uncertain) {
-                <button nz-button nzSize="small" (click)="q.uncertain = false">
-                  <mj-i n="ok" />标为已核对
+                <button
+                  nz-button
+                  nzSize="small"
+                  (click)="q.uncertain = false"
+                  [disabled]="!!q.key_check && needsAnswer(q)"
+                >
+                  <mj-i n="ok" />{{ q.key_check ? '我已核实答案' : '标为已核对' }}
                 </button>
               } @else {
                 <button nz-button nzType="link" nzSize="small" (click)="q.uncertain = true">
@@ -140,6 +152,22 @@
             <button class="textbtn" (click)="jump(k)">
               原卷 {{ questions[k].source_no }} · 第 {{ k + 1 }} 题 {{ questions[k].points }} 分 →
             </button>
+          }
+        </div>
+      }
+      @if (q.key_check && q.uncertain) {
+        <div class="key-evidence">
+          <b>{{ q.key_check === 'missing' ? '未找到参考答案' : '识别结果与参考答案不一致' }}</b>
+          @if (needsAnswer(q)) {
+            <span>{{
+              q.kind === 'written' ? '请补充参考答案和评分标准。' : '请在下方选择正确选项，并核对解析。'
+            }}</span>
+          } @else {
+            <span
+              >AI 建议仅供参考。核对{{
+                q.kind === 'written' ? '评分标准' : '选项和解析'
+              }}后，点击「我已核实答案」。</span
+            >
           }
         </div>
       }

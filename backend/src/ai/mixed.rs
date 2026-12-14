@@ -30,7 +30,12 @@ pub(crate) fn parse(input: Value) -> Result<Vec<Questions>> {
     qs.into_iter()
         .zip(children)
         .enumerate()
-        .map(|(i, (q, raw))| {
+        .map(|(i, (mut q, raw))| {
+            if q.source_no.is_empty()
+                && let Some(label) = crate::printed::simple_number(&q.text)
+            {
+                q.source_no = label.to_string();
+            }
             if raw.is_empty() {
                 return Ok(vec![q]);
             }
