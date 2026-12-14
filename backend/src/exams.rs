@@ -98,7 +98,13 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     out["paper"] = json!(e.paper_source);
     out["key"] = json!(e.key_source);
     out["error"] = json!(e.error);
-    out["questions"] = json!(questions(&mut c, &id).await?);
+    let mut qs = questions(&mut c, &id).await?;
+    // Also present unverified legacy drafts with separate reviewer guidance.
+    // Opening the editor never writes to the saved draft or a live exam.
+    if e.state == "draft" && rows.is_empty() {
+        feedback::separate(&mut qs);
+    }
+    out["questions"] = json!(qs);
     let progress = progress::sheets(&mut c, &id).await?;
     out["attempts"] = rows
         .iter()

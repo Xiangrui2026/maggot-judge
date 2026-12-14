@@ -171,6 +171,12 @@
           }
         </div>
       }
+      @if (q.key_note) {
+        <details class="teacher-note" [open]="q.uncertain && !q.rubric.trim()">
+          <summary>已分离的核对说明 · 仅教师可见</summary>
+          <mj-view [value]="q.key_note" />
+        </details>
+      }
       @if (q.notice && q.uncertain) {
         <div class="review-notice"><mj-i n="alert" [size]="15" /> {{ q.notice }}</div>
       } @else if (q.notice) {
@@ -234,6 +240,9 @@
                 q.kind === 'multi' ? '漏选分仅在选择了部分正确项且无错选时生效。' : ''
               }}
             </p>
+            @if (q.key_note && !q.rubric.trim()) {
+              <p class="key-reminder">本题还没有学生可见的解析。请核实答案后在下方补充解题方法。</p>
+            }
             <mj-rich
               label="学生可见的本题分析"
               [(value)]="q.rubric"

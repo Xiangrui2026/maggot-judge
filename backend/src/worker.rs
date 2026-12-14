@@ -217,7 +217,9 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
             system,
             layout: &layout,
         };
-        run.process(model.as_ref(), input).await?
+        let mut parsed = run.process(model.as_ref(), input).await?;
+        feedback::separate(&mut parsed);
+        parsed
     };
     if let Some(m) = model.planner() {
         run.align(

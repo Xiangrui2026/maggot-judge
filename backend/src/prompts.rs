@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 pub const DEFAULT: &str = include_str!("analysis-default.md");
 pub const FORMAT: &str = r#"只返回单个 JSON 对象，必需字段为 questions 数组。不要输出 Markdown 围栏。
+客观题 rubric 会直接进入学生的成绩报告，只写解题分析。参考答案缺失、录入情况、建议选项与要求教师核对的文字仅写入 notice。若缺少可靠依据，不要猜测，可将 correct 留空数组，等待教师补全。
 每题 kind 为 single 单选、multi 多选、bool 判断或 written 主观。text 为非空题干，options 为按 A-L 顺序的字符串数组，去掉字母前缀。判断题固定 ["正确","错误"]。correct 是正确选项字母数组。主观题 options 和 correct 都为 []。points 是正数，partial 是非负数，两者至多两位小数。rubric 是参考解答和评分说明。page 为题干起始页（试题卷物理页，从 1 开始）。uncertain 为布尔值，notice 是仅教师可见的核对说明，确定时留空。
 source_no 是原卷印刷题号和小问编号，如 "4"、"4(2)"、"Ⅰ-3-a"。只写编号，不含题干、分值或答案。没有印刷题号时普通题可留空。若提供 printed，按其 source_no、targets 中的试卷页和答案页逐题核对。choices 非空时逐项对照选项。missing_key=true 表示该题没有录入答案，不要把邻题的答案拿过来。参考答案确实缺失时设置 uncertain=true，notice 写明缺失原因，可在有依据时给教师待核实的建议，无法确定时 correct 返回 []，不要猜测。
 混合题必须拆分。若主观题中包含有选项、单独判分的单选、多选或判断小问，把每个客观小问按原顺序放在同一主观题的 embedded 数组，父题的 text 在对应原位置留且只留一个 [[客观1]]、[[客观2]] 等标记。保留其前后材料和其他小问原号，不另在顶层重复。父题 points 填未扣除客观小问的大题总分，rubric 只写剩余主观部分的评分标准，系统会自动扣除各个客观小问分值。embedded 内的每题按普通客观题格式填写，source_no 必须为全卷唯一的完整小问号，text 写清原题和必要的共享条件，配图与选项按小问独立从 1 编号。若所有小问都是客观题，逐题独立作为顶层客观题。没有选项的开放问答、填空、计算、仅举例的 A/B 变量不改题型。选项、题型或分值依据不足时必须标记 uncertain 并说明。

@@ -1199,10 +1199,25 @@ async fn manual_key_check_is_required_for_a_draft_with_a_suggested_answer() {
     let q = &mut draft["questions"][0];
     q["key_check"] = json!("missing");
     q["uncertain"] = json!(true);
+    q["rubric"] = json!("参考答案缺失，请教师核对。用排除法解答。");
     let mut changes = json!({"settings":draft["settings"],"questions":draft["questions"],"version":draft["version"],"publish":false});
     t.call("teacher", "PUT", &path, changes.clone(), 200).await;
     t.call("student", "GET", &path, Value::Null, 404).await;
     let current = t.get("teacher", &format!("{path}/manage")).await;
+    assert_eq!(current["questions"][0]["rubric"], "用排除法解答。");
+    assert_eq!(
+        current["questions"][0]["key_note"],
+        "参考答案缺失，请教师核对。"
+    );
+    let saved = db::questions(
+        &mut t.s.db.acquire().await.unwrap(),
+        copy["id"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(saved[0].rubric.contains("请教师核对"));
+    assert!(saved[0].key_note.is_empty());
+    changes["questions"] = current["questions"].clone();
     changes["version"] = current["version"].clone();
     changes["publish"] = json!(true);
     t.call("teacher", "PUT", &path, changes.clone(), 422).await;

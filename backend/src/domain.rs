@@ -137,6 +137,9 @@ pub enum KeyCheck {
 pub struct Question {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_check: Option<KeyCheck>,
+    /// Instructions directed at the reviewer, kept out of grade reports.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_note: String,
     /// Original printed number (including subquestion). Never the answer key.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_no: String,
@@ -210,6 +213,7 @@ impl Question {
     }
     pub fn validate(&self) -> Result<()> {
         check(self.notice.len() <= 3000, "题目核对说明过长")?;
+        check(self.key_note.len() <= 30000, "教师补充说明过长")?;
         check(
             self.key_pages.len() <= 50 && self.key_pages.iter().all(|n| (1..=50).contains(n)),
             "参考答案页码超出范围",
@@ -231,7 +235,7 @@ impl Question {
             self.page.is_none_or(|p| (1..=50).contains(&p)),
             "试卷页码超出范围",
         )?;
-        let pending = self.uncertain && self.key_check == Some(KeyCheck::Missing);
+        let pending = self.uncertain && self.key_check.is_some();
         if self.written() {
             check(
                 self.options.is_empty()

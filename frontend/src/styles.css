@@ -2685,6 +2685,21 @@ mj-rich {
   border-color: #e7a36d;
   background: #fff2e6;
 }
+.teacher-note {
+  border-left: 3px solid #a3bde9;
+  padding: 6px 12px;
+  color: #465e82;
+  background: #f5f8ff;
+  border-radius: 4px;
+}
+.teacher-note summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+.teacher-note .rich-view {
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
 .key-evidence {
   display: flex;
   flex-wrap: wrap;

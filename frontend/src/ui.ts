@@ -227,6 +227,7 @@ export interface Question {
   page?: number;
   key_pages?: number[];
   key_check?: 'missing' | 'conflict';
+  key_note?: string;
   uncertain?: boolean;
 }
 export interface AnalysisProgress {

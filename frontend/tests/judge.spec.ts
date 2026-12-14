@@ -961,6 +961,7 @@ test('teacher can save an incomplete key and must verify suggestions before publ
       kind: 'single',
       uncertain: true,
       key_check: n === 1 ? 'missing' : 'conflict',
+      key_note: n === 1 ? '未录入答案。请教师核对 $x=3$。' : '',
       text: n + '. 请选择符合题意的一项。',
       options: ['选项一', '选项二'],
       correct: n === 1 ? [] : ['B'],
@@ -990,6 +991,10 @@ test('teacher can save an incomplete key and must verify suggestions before publ
   await expect(first.locator('.proof-original canvas')).toBeVisible();
   await expect(first.locator('.proof-original')).toContainText('对应第 1 页');
   await expect(first.locator('.key-evidence')).toContainText('未找到参考答案');
+  await first.getByText('已分离的核对说明 · 仅教师可见').click();
+  await expect(first.locator('.teacher-note .katex')).toBeVisible();
+  await expect(first.locator('mj-rich')).not.toHaveCount(0);
+  await expect(first.locator('mj-rich').filter({ hasText: '未录入答案' })).toHaveCount(0);
   const confirm = first.getByRole('button', { name: '我已核实答案' });
   await expect(confirm).toBeDisabled();
   await page.getByRole('button', { name: '保存草稿' }).click();

@@ -170,6 +170,7 @@ fn parse_plain(input: Value) -> Result<Questions> {
             if let Some(obj) = item.as_object_mut() {
                 obj.remove("key_pages");
                 obj.remove("key_check");
+                obj.remove("key_note");
                 if let Some(no) = obj.get_mut("source_no") {
                     let cleaned = match &*no {
                         Value::Null => String::new(),
@@ -182,7 +183,7 @@ fn parse_plain(input: Value) -> Result<Questions> {
             }
             let mut q = serde_json::from_value::<Question>(item)
                 .map_err(|_| issue("模型返回的题目格式有误，请核对页码、漏选分与评分说明"))?;
-            if q.needs_answer() {
+            if q.needs_answer() || feedback::missing(&q.rubric) || feedback::missing(&q.notice) {
                 q.flag_key(KeyCheck::Missing);
             }
             Ok(q)
