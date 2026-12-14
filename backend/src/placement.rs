@@ -6,10 +6,11 @@ use crate::{
     agent::Run,
     ai::{DocumentModel, Pages},
     domain::{Question, Questions},
-    figures::{Figure, Rect, marker},
+    figures::{Figure, Rect, legacy, marker},
     graphics::Sheet,
     layout::Layout,
 };
+use checkpoint::Resumable;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -29,12 +30,6 @@ struct Slot {
     #[serde(skip_serializing_if = "Option::is_none")]
     prior: Option<Figure>,
 }
-fn legacy(f: &Figure) -> bool {
-    f.alt == format!("原卷第 {} 页插图", f.page)
-        || f.alt == format!("试题原卷第 {} 页", f.page)
-        || f.rect == figures::WHOLE
-        || f.alt == format!("原页 {} · 图表与公式", f.page)
-}
 fn field(q: &Question, part: usize) -> &str {
     if part == 0 {
         &q.text
@@ -48,6 +43,95 @@ fn field_mut(q: &mut Question, part: usize) -> &mut String {
     } else {
         &mut q.options[part - 1]
     }
+}
+/// Keep original byte offsets. A rich editor often emits a single HTML line
+/// with multiple paragraphs. Tables and display math must stay intact.
+fn blocks(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut table = 0u32;
+    let mut display = None;
+    while i < s.len() {
+        let tail = &s[i..];
+        if let Some(close) = display {
+            if tail.starts_with(close) {
+                i += 2;
+                display = None;
+            } else {
+                i += tail.chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if tail.starts_with("$$") || tail.starts_with("\\[") {
+            display = Some(if tail.starts_with("$$") { "$$" } else { "\\]" });
+            i += 2;
+            continue;
+        }
+        if tail.starts_with("<table>") || tail.starts_with("<table ") {
+            table += 1;
+        }
+        if tail.starts_with("</table>") {
+            table = table.saturating_sub(1);
+        }
+        if table == 0 {
+            let end = if let Some(after) = tail.strip_prefix('\n') {
+                // One slot for all consecutive rows of a Markdown table.
+                let row = s[start..i].rsplit('\n').next().unwrap_or_default();
+                let next = after.split('\n').next().unwrap_or_default();
+                if row.contains('|') && next.contains('|') {
+                    None
+                } else {
+                    Some(i + 1)
+                }
+            } else if tail.starts_with('<') {
+                [
+                    "</p>", "</h1>", "</h2>", "</h3>", "</h4>", "</table>", "</li>", "<br>",
+                    "<br/>", "<br />",
+                ]
+                .iter()
+                .find(|token| tail.starts_with(**token))
+                .map(|token| i + token.len())
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                out.push(&s[start..end]);
+                start = end;
+                i = end;
+                continue;
+            }
+        }
+        i += tail.chars().next().unwrap().len_utf8();
+    }
+    if start < s.len() {
+        out.push(&s[start..])
+    }
+    out
+}
+fn mentions_picture(q: &Question) -> bool {
+    std::iter::once(&q.text).chain(&q.options).any(|s| {
+        let lower = s.to_ascii_lowercase();
+        [
+            "如图",
+            "下图",
+            "上图",
+            "图示",
+            "见图",
+            "如下图所示",
+            "左图",
+            "右图",
+            "反应路线如下",
+            "装置如下",
+            "图中",
+            "图像如下",
+            "如右图",
+            "fig.",
+            "figure ",
+        ]
+        .iter()
+        .any(|tag| lower.contains(tag))
+    })
 }
 // Stable numeric IDs point to original UTF-8 boundaries. A change of target
 // field requires choosing a slot from that field, never an arbitrary offset.
@@ -88,7 +172,7 @@ fn slots(qs: &mut [Question]) -> Vec<Slot> {
                 } else {
                     (rest, None)
                 };
-                for s in segment.split_inclusive('\n') {
+                for s in blocks(segment) {
                     let start = clean.len();
                     clean.push_str(s);
                     if !s.trim().is_empty() {
@@ -309,8 +393,26 @@ fn place(qs: &mut [Question], all: &[Slot], pages: Vec<(u32, Checked)>) -> Resul
     for (i, k, pos, s) in planned.into_iter().rev() {
         field_mut(&mut qs[i], k).insert_str(pos, &s)
     }
-    for q in qs {
+    for (i, q) in qs.iter_mut().enumerate() {
+        // Older crops of simple tables or typeset equations may legitimately
+        // disappear. Never silently lose the only drawing that prose references.
+        if q.figures.is_empty() && mentions_picture(q) {
+            add_warning(
+                q,
+                "正文提到插图但未找到可确认的图形，请对照原卷补充或更正。",
+            );
+        }
         for part in 0..=q.options.len() {
+            let had_image = all.iter().any(|s| {
+                s.question == i + 1
+                    && s.part == part
+                    && s.prior
+                        .as_ref()
+                        .is_some_and(|f| !f.alt.contains("表") && !f.alt.contains("公式"))
+            });
+            if had_image && !field(q, part).contains("[[图") {
+                add_warning(q, "原有插图位置未能确认，请检查题干和选项是否缺图。");
+            }
             let v = field_mut(q, part);
             *v = v.trim().to_owned();
             if v.is_empty() {
@@ -383,7 +485,12 @@ impl Run<'_> {
                 .filter(|r| r.page == page)
                 .map(|r| r.rect)
                 .collect::<Vec<_>>();
+            let needs_art = owners.iter().any(|&n| {
+                let q = &proposed[n - 1];
+                mentions_picture(q) || q.notice.contains("图表或公式可能遗漏")
+            });
             if !t.force
+                && !needs_art
                 && !t.layout.scans.contains(&page)
                 && !t.layout.regions.iter().any(|r| r.page == page)
                 && embedded.is_empty()
@@ -451,87 +558,30 @@ impl Run<'_> {
                     add_issue(&mut result.issues, &all, &allow, c.slot, &owners)
                 }
             }
-            for (batch, chunk) in candidates.chunks(4).enumerate() {
-                let name = format!("visual-check-{page}-{batch}");
-                if let Some(saved) = self.load::<Checked>(&name).await? {
-                    result.issues.extend(saved.issues);
-                    result.regions.extend(saved.regions);
-                    continue;
-                }
-                self.progress(
-                    "figures",
-                    &format!(
-                        "对照原页检查第 {page} 页图块、边界和插入位置（第 {} 批）",
-                        batch + 1
-                    ),
-                    idx,
-                    t.pages.len(),
+            let verifier = Verifier {
+                run: self,
+                task: &t,
+                page,
+                index: idx,
+                candidates: &candidates,
+                sheet: &sheet,
+                visible: &visible,
+                allow: &allow,
+                slots: &all,
+                embedded: &embedded,
+                owners: &owners,
+            };
+            let batches = self
+                .batches(
+                    &format!("visual-check-{page}"),
+                    candidates.len(),
+                    4,
+                    |first, last| verifier.verify(first, last),
                 )
                 .await?;
-                let mut approved = Checked::default();
-                let marked = sheet.guide(&chunk.iter().map(|c| c.rect).collect::<Vec<_>>())?;
-                let crops = chunk
-                    .iter()
-                    .map(|c| sheet.preview(c.rect))
-                    .collect::<Result<Vec<_>>>()?;
-                let request =
-                    json!({"page":page,"slots":visible,"regions":chunk,"teacher_note":t.note});
-                let v = t
-                    .model
-                    .step(
-                        VERIFY,
-                        &request.to_string(),
-                        &[
-                            ("原页和彩色候选框", &[marked]),
-                            ("实际裁图，依次对应编号", &crops),
-                        ],
-                        "verdicts",
-                    )
-                    .await
-                    .map_err(|e| e.context(&format!("第 {page} 页配图复核")))?;
-                let decisions: Vec<Verdict> = serde_json::from_value(v)
-                    .map_err(|_| Error::unavailable(&format!("第 {page} 页配图复核格式有误")))?;
-                let mut seen = BTreeSet::new();
-                if decisions.len() != chunk.len()
-                    || decisions
-                        .iter()
-                        .any(|d| d.id == 0 || d.id > chunk.len() || !seen.insert(d.id))
-                {
-                    return Err(Error::unavailable(&format!(
-                        "第 {page} 页有配图没有完成复核"
-                    )));
-                }
-                for d in decisions {
-                    let mut c = chunk[d.id - 1].clone();
-                    match d.action.as_str() {
-                        "keep" => approved.regions.push(c),
-                        "drop" => {}
-                        "adjust" => {
-                            if let Some(rect) = d.rect {
-                                c.rect = rect
-                            }
-                            if let Some(id) = d.slot {
-                                c.slot = id;
-                                c.quote.clear()
-                            }
-                            if let Some(side) = d.side {
-                                c.side = side
-                            }
-                            if let Some(quote) = d.quote {
-                                c.quote = quote
-                            }
-                            if clean_candidate(&mut c, &allow, &all, &sheet, &embedded) {
-                                approved.regions.push(c)
-                            } else {
-                                add_issue(&mut approved.issues, &all, &allow, c.slot, &owners)
-                            }
-                        }
-                        _ => add_issue(&mut approved.issues, &all, &allow, c.slot, &owners),
-                    }
-                }
-                self.save(&name, &approved).await?;
-                result.issues.extend(approved.issues);
-                result.regions.extend(approved.regions);
+            for checked in batches {
+                result.issues.extend(checked.issues);
+                result.regions.extend(checked.regions);
             }
             self.save(&step, &result).await?;
             checked_pages.push((page, result));
@@ -547,5 +597,156 @@ impl Run<'_> {
         }
         *qs = proposed;
         Ok(())
+    }
+}
+
+struct Verifier<'a> {
+    run: &'a Run<'a>,
+    task: &'a Task<'a>,
+    page: u32,
+    index: usize,
+    candidates: &'a [Candidate],
+    sheet: &'a Sheet,
+    visible: &'a [&'a Slot],
+    allow: &'a BTreeSet<usize>,
+    slots: &'a [Slot],
+    embedded: &'a [Rect],
+    owners: &'a BTreeSet<usize>,
+}
+impl Verifier<'_> {
+    async fn verify(&self, first: usize, last: usize) -> Result<Vec<Checked>> {
+        let page = self.page;
+        let chunk = &self.candidates[first - 1..last];
+        self.run
+            .progress(
+                "figures",
+                &format!("对照原页检查第 {page} 页图块、边界和插入位置（第 {first}–{last} 张）"),
+                self.index,
+                self.task.pages.len(),
+            )
+            .await?;
+        let mut approved = Checked::default();
+        let marked = self
+            .sheet
+            .guide(&chunk.iter().map(|c| c.rect).collect::<Vec<_>>())?;
+        let crops = chunk
+            .iter()
+            .map(|c| self.sheet.preview(c.rect))
+            .collect::<Result<Vec<_>>>()?;
+        let request =
+            json!({"page":page,"slots":self.visible,"regions":chunk,"teacher_note":self.task.note});
+        let v = self
+            .task
+            .model
+            .step(
+                VERIFY,
+                &request.to_string(),
+                &[
+                    ("原页和彩色候选框", &[marked]),
+                    ("实际裁图，依次对应编号", &crops),
+                ],
+                "verdicts",
+            )
+            .await
+            .map_err(|e| e.context(&format!("第 {page} 页配图复核")))?;
+        let decisions: Vec<Verdict> = serde_json::from_value(v)
+            .map_err(|_| Error::batch(&format!("第 {page} 页配图复核格式有误")))?;
+        let mut seen = BTreeSet::new();
+        if decisions.len() != chunk.len()
+            || decisions
+                .iter()
+                .any(|d| d.id == 0 || d.id > chunk.len() || !seen.insert(d.id))
+        {
+            return Err(Error::batch(&format!("第 {page} 页有配图没有完成复核")));
+        }
+        for d in decisions {
+            let mut c = chunk[d.id - 1].clone();
+            match d.action.as_str() {
+                "keep" => approved.regions.push(c),
+                "drop" => {}
+                "adjust" => {
+                    if let Some(rect) = d.rect {
+                        c.rect = rect
+                    }
+                    if let Some(id) = d.slot {
+                        c.slot = id;
+                        c.quote.clear()
+                    }
+                    if let Some(side) = d.side {
+                        c.side = side
+                    }
+                    if let Some(quote) = d.quote {
+                        c.quote = quote
+                    }
+                    if clean_candidate(&mut c, self.allow, self.slots, self.sheet, self.embedded) {
+                        approved.regions.push(c)
+                    } else {
+                        add_issue(
+                            &mut approved.issues,
+                            self.slots,
+                            self.allow,
+                            c.slot,
+                            self.owners,
+                        )
+                    }
+                }
+                _ => add_issue(
+                    &mut approved.issues,
+                    self.slots,
+                    self.allow,
+                    c.slot,
+                    self.owners,
+                ),
+            }
+        }
+
+        Ok(vec![approved])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_paragraphs_and_table_or_formula_are_indivisible() {
+        let text = "<p>（1）见下图。</p><p>（2）写出计算式</p><table><tr><td><p>数值</p></td></tr></table>\n$$x\n+y$$\n|a|b|\n|-|-|\n|1|2|\n解答";
+        let runs = blocks(text);
+        assert_eq!(runs.concat(), text);
+        assert_eq!(runs[0], "<p>（1）见下图。</p>");
+        assert_eq!(runs[1], "<p>（2）写出计算式</p>");
+        assert!(runs[2].ends_with("</table>"));
+        assert!(runs.iter().any(|s| s.contains("$$x\n+y$$")));
+        assert!(runs.iter().any(|s| s.contains("|a|b|\n|-|-|\n|1|2|")));
+        let mut qs: Questions = serde_json::from_value(
+            json!([{"kind":"written","text":text,"points":10.0,"rubric":"see key"}]),
+        )
+        .unwrap();
+        let refs = slots(&mut qs);
+        let mut missing = qs.clone();
+        place(&mut missing, &refs, Vec::new()).unwrap();
+        assert!(missing[0].uncertain && missing[0].figures.is_empty());
+        let picture = Candidate {
+            kind: "diagram".into(),
+            slot: 1,
+            side: "after".into(),
+            quote: String::new(),
+            rect: [60, 60, 270, 320],
+            alt: "图".into(),
+        };
+        place(
+            &mut qs,
+            &refs,
+            vec![(
+                1,
+                Checked {
+                    regions: vec![picture],
+                    ..Default::default()
+                },
+            )],
+        )
+        .unwrap();
+        assert!(qs[0].text.contains("</p>\n\n[[图1]]\n\n<p>（2）"));
+        assert!(!qs[0].uncertain);
     }
 }

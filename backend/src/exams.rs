@@ -99,7 +99,17 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     out["key"] = json!(e.key_source);
     out["error"] = json!(e.error);
     out["questions"] = json!(questions(&mut c, &id).await?);
-    out["attempts"] = rows.iter().map(Attempt::for_teacher).collect();
+    let progress = progress::sheets(&mut c, &id).await?;
+    out["attempts"] = rows
+        .iter()
+        .map(|a| {
+            let mut v = a.for_teacher();
+            if let Some(p) = progress.get(&a.id) {
+                v["grading"] = p.clone()
+            }
+            v
+        })
+        .collect();
     out["now"] = json!(now());
     Ok(Json(out))
 }

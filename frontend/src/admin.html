@@ -64,12 +64,17 @@
   </section>
   <section class="panel stack">
     <h2>任务分配</h2>
-    <p class="muted">请选择支持图片输入和结构化输出的模型。更改将用于后续任务，正在处理的请求不受影响。</p>
+    <p class="muted">
+      请选择支持流式输出和 JSON 的模型。解析和阅卷还需要图片输入。更改将用于后续任务，正在处理的请求不受影响。
+    </p>
     <div class="assign">
       @for (t of tasks; track t.id) {
         <div>
-          <span>{{ t.label }}</span
-          ><nz-select [attr.aria-label]="t.label" nzPlaceHolder="选择模型" [(ngModel)]="c.tasks[t.id]">
+          <span>{{ t.label }}</span><nz-select
+            [attr.aria-label]="t.label"
+            nzPlaceHolder="选择模型"
+            [(ngModel)]="c.tasks[t.id]"
+          >
             @for (m of c.items; track m.id) {
               <nz-option [nzLabel]="modelLabel(m)" [nzValue]="m.id" />
             }

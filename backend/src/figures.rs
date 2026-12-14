@@ -22,6 +22,12 @@ pub struct Figure {
     #[serde(default)]
     pub alt: String,
 }
+pub(crate) fn legacy(f: &Figure) -> bool {
+    f.alt == format!("原卷第 {} 页插图", f.page)
+        || f.alt == format!("试题原卷第 {} 页", f.page)
+        || f.rect == WHOLE
+        || f.alt == format!("原页 {} · 图表与公式", f.page)
+}
 pub fn marker(n: usize) -> String {
     format!("[[图{n}]]")
 }
@@ -371,30 +377,24 @@ pub async fn crop(
     Ok(Json(json!(f)))
 }
 
+/// Fetch only the linked crops of this question, preserving the original marker
+/// numbers even when a previous release auto-attached a page fragment.
 pub async fn grading_images(
-    s: &App,
+    pool: &SqlitePool,
     eid: &str,
-    qs: &[Question],
+    q: &Question,
 ) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
     let mut labels = Vec::new();
     let mut bytes = Vec::new();
-    let mut total = 0;
-    for (i, q) in qs.iter().enumerate().filter(|(_, q)| q.written()) {
-        for (k, f) in q.figures.iter().enumerate() {
-            let jpeg: Vec<u8> =
-                sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND linked=1")
-                    .bind(eid)
-                    .bind(&f.id)
-                    .fetch_one(&s.db)
-                    .await?;
-            total += jpeg.len();
-            check(
-                total <= 30 * 1024 * 1024,
-                "主观题插图过大，请对照试卷人工评分",
-            )?;
-            labels.push(format!("第 {} 题 {}", i + 1, marker(k + 1)));
-            bytes.push(jpeg);
-        }
+    for (i, f) in q.figures.iter().enumerate().filter(|(_, f)| !legacy(f)) {
+        let jpeg: Vec<u8> =
+            sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND linked=1")
+                .bind(eid)
+                .bind(&f.id)
+                .fetch_one(pool)
+                .await?;
+        labels.push(marker(i + 1));
+        bytes.push(jpeg);
     }
     Ok((labels, bytes))
 }

@@ -220,7 +220,7 @@ pub async fn login(State(s): State<App>, Query(q): Query<Login>) -> Result<Respo
     store.retain(|_, f| f.until > now());
 
     if store.len() >= 512 {
-        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "稍后再试".into()));
+        return Err(Error::new(StatusCode::TOO_MANY_REQUESTS, "稍后再试"));
     }
     store.insert(id.clone(), flow);
     let mut r = Redirect::to(url.as_str()).into_response();

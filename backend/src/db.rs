@@ -21,7 +21,10 @@ pub async fn open(file: &str) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 pub async fn write(s: &App) -> Result<Transaction<'static, Sqlite>> {
-    Ok(s.db.begin_with("BEGIN IMMEDIATE").await?)
+    write_pool(&s.db).await
+}
+pub async fn write_pool(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
+    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
 }
 #[derive(FromRow)]
 pub struct Exam {
@@ -67,6 +70,8 @@ pub struct Attempt {
     pub student: String,
     pub name: String,
     pub imported: bool,
+    pub scan_warning: Option<String>,
+    pub grading_warning: Option<String>,
     pub state: String,
     pub started: i64,
     pub deadline: i64,
@@ -103,6 +108,8 @@ impl Attempt {
         let mut v = self.summary();
         v["name"] = json!(self.name);
         v["imported"] = json!(self.imported);
+        v["scanWarning"] = json!(self.scan_warning);
+        v["gradingWarning"] = json!(self.grading_warning);
         v["objective"] = json!(self.objective.map(units));
         v["error"] = json!(self.error);
         v

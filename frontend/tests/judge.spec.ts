@@ -173,9 +173,13 @@ test('publish, sit, upload, recalculate, correct, release, and import', async ({
   await expect(page.locator('.review-grid canvas')).toBeVisible();
   await shot(page, 'review');
   const grade = page.locator('nz-input-number input').last();
+  const stream = page.waitForResponse(
+    (r) => r.url().endsWith('/calculate') && r.request().method() === 'POST'
+  );
   await grade.fill('50');
   await grade.press('Tab');
   await editRich(page, '学生可见评语', '实验设计合理，需补充实验结论。');
+  expect((await stream).headers()['content-type']).toContain('text/event-stream');
   await expect(page.locator('.editor-footer')).toContainText('折算分 45');
   await page.getByText('确认并登记成绩').click();
   await page.locator('.ant-modal-footer .ant-btn-primary').click();
@@ -276,6 +280,10 @@ test('original art, teacher cropping, editable tables and private illustrated PD
   const gallery = page.locator('.editor .paper-figure');
   await expect(gallery).toHaveCount(3);
   await expect(gallery.first()).toHaveJSProperty('complete', true);
+  await page.getByRole('button', { name: '重新校对配图' }).click();
+  await page.locator('.ant-modal-footer .ant-btn-primary').last().click();
+  await expect(page.getByText(/已重新校对配图/)).toBeVisible({ timeout: 40000 });
+  await expect(gallery).toHaveCount(3);
   await page.getByRole('button', { name: '编辑第 4 题题干' }).click();
   const modal = page.locator('.rich-dialog');
   const box = modal.locator('[contenteditable=true]');
@@ -565,6 +573,24 @@ test('teacher watches parsing progress, sees retry time and resumes a failed ste
   await page.route('**/api/exams/inprogress/manage', (r) =>
     r.fulfill({ json: { ...exam, state, error: state === 'failed' ? '试卷解析遇到限流' : '', now } })
   );
+  await page.route('**/api/exams/inprogress/progress', (r) => {
+    const analysis = resumed
+      ? {
+          ...exam.analysis,
+          done: 4,
+          saved: 10,
+          tries: 0,
+          due: 0,
+          error: undefined,
+          detail: '提取第 5 题',
+          pulse: { phase: 'receiving', stream: true, bytes: 713, time: now },
+        }
+      : exam.analysis;
+    return r.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: ' + JSON.stringify({ state, version: 3, analysis }) + '\n\n',
+    });
+  });
   await page.route('**/api/exams/inprogress/retry', (r) => {
     resumed++;
     state = 'analyzing';
@@ -586,6 +612,11 @@ test('teacher watches parsing progress, sees retry time and resumes a failed ste
   await page.getByRole('button', { name: '继续解析' }).click();
   await expect(panel).toContainText('提取题目、图表与公式');
   expect(resumed).toEqual(1);
+  await expect(panel.getByRole('progressbar')).toHaveAttribute('value', '4');
+  await expect(panel).toContainText('正在流式接收');
+  await expect(panel).toContainText('713 字节');
+  await width(page);
+  await shot(page, 'processing-stream');
 });
 test('teacher compares flagged questions against source pages and saves reviewed state', async ({ page }) => {
   await login(page, 'teacher');
@@ -676,4 +707,146 @@ test('teacher compares flagged questions against source pages and saves reviewed
   await expect(nav).toContainText('待核对 1 题');
   await page.getByRole('button', { name: '恢复待核对' }).click();
   await expect(nav).toContainText('待核对 2 题');
+});
+test('teacher sees live per-paper marking updates and teacher-only warnings', async ({ page }) => {
+  await login(page, 'teacher');
+  const now = Math.floor(Date.now() / 1000);
+  const make = (id: string, name: string, state: string) => ({
+    id,
+    name,
+    state,
+    submitted: now,
+    imported: true,
+    hasSheet: true,
+  });
+  const exam = {
+    id: 'streaming-grade',
+    author: 'teacher',
+    created: now - 300,
+    version: 1,
+    state: 'published',
+    questions: [],
+    settings: {
+      title: '化学竞赛模拟试卷',
+      description: '',
+      invites: [],
+      opens: now - 200,
+      closes: now + 9000,
+      minutes: 60,
+      scoring: '',
+      rules: '',
+      parse_note: '',
+      private: false,
+      maximum: 100,
+    },
+    attempts: [
+      make('s1', '模拟学生甲', 'queued'),
+      make('s2', '模拟学生乙', 'queued'),
+      { ...make('s3', '模拟学生丙', 'review'), gradingWarning: '需核对跨页作答' },
+    ],
+  };
+  await page.route('**/api/exams/streaming-grade/manage', (r) => r.fulfill({ json: exam }));
+  await page.route('**/api/exams/streaming-grade/progress', (r) =>
+    r.fulfill({
+      contentType: 'text/event-stream',
+      body:
+        'data: ' +
+        JSON.stringify({
+          state: 'published',
+          version: 1,
+          sheets: {
+            s1: {
+              stage: 'mark',
+              done: 3,
+              total: 8,
+              detail: '评阅第 4 题的作答与给分点',
+              pulse: { phase: 'receiving', stream: true, time: now, bytes: 815 },
+            },
+            s2: { stage: 'queued' },
+          },
+        }) +
+        '\n\n',
+    })
+  );
+  await page.goto('/manage/streaming-grade');
+  const table = page.locator('tbody');
+  await expect(table).toContainText('815 字节');
+  await expect(table).toContainText('有作答需要核对');
+  await expect(table.getByRole('progressbar')).toHaveAttribute('value', '3');
+  await page.locator('nz-switch button').click();
+  await expect(table).toContainText('评阅第 4 题');
+  await shot(page, 'grading-stream');
+  await page.setViewportSize({ width: 320, height: 720 });
+  await width(page);
+});
+test('interrupted conversion stays unregistered and a new edit replaces the stale preview', async ({
+  page,
+}) => {
+  await login(page, 'teacher');
+  const review = {
+    id: 'live',
+    exam: { id: 'sim', settings: { title: '流式折算练习' } },
+    version: 1,
+    state: 'review',
+    name: '模拟学生',
+    hasSheet: false,
+    history: [],
+    answers: {},
+    proposed: { 1: { points: 6, comment: '样例评语' } },
+    questions: [{ kind: 'written', text: '样例题目', points: 10, rubric: '评分依据', figures: [] }],
+    rules: '原始分乘二',
+    calculation: { score: 12, parts: [], explanation: '折算至 20 分' },
+  };
+  let submissions = 0;
+  await page.route('**/api/attempts/live/review', (r) => {
+    if (r.request().method() === 'POST') submissions++;
+    return r.fulfill({ json: review });
+  });
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  let staleSeen!: () => void;
+  const stale = new Promise<void>((resolve) => (staleSeen = resolve));
+  await page.route('**/api/attempts/live/calculate', async (r) => {
+    const n = r.request().postDataJSON().marks[1].points;
+    expect(r.request().headers()['accept']).toBe('text/event-stream');
+    const data = (v: unknown) => 'data: ' + JSON.stringify(v) + '\r\n\r\n';
+    const head =
+      data({ started: true }) +
+      ': keepalive\n\n' +
+      data({ pulse: { phase: 'receiving', bytes: 337, stream: true } });
+    if (n === 7) return r.fulfill({ contentType: 'text/event-stream', body: head });
+    if (n === 8) {
+      staleSeen();
+      await pending;
+    }
+    return r.fulfill({
+      contentType: 'text/event-stream',
+      body:
+        head +
+        data({
+          result: {
+            token: 'synthetic-preview',
+            calculation: { score: n * 2, parts: [], explanation: '原始分乘以二' },
+          },
+        }),
+    });
+  });
+  await page.goto('/review/live');
+  const grade = page.locator('nz-input-number input').last();
+  const footer = page.locator('.editor-footer');
+  const change = async (n: string) => {
+    await grade.fill(n);
+    await grade.press('Tab');
+  };
+  await change('7');
+  await expect(footer).toContainText('未收到完整核算结果');
+  await expect(footer).toContainText('待核算');
+  await change('8');
+  await stale;
+  await change('9');
+  await expect(footer).toContainText('折算分 18');
+  release();
+  await page.getByText('确认并登记成绩').click();
+  await expect(page.locator('.ant-modal-body')).toContainText('18 分');
+  expect(submissions).toBe(0);
 });

@@ -1,5 +1,5 @@
-//! Admin-supplied OpenAI-compatible endpoints. Resolve on each call and pin
-//! only public addresses to the TLS client, including when a hostname changes.
+//! Admin-supplied OpenAI-compatible endpoints. Resolve once per model adapter and
+//! pin public addresses for the lifetime of this job. Never reuse across profiles.
 use super::*;
 use std::net::{IpAddr, SocketAddr};
 

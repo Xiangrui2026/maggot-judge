@@ -1,3 +1,4 @@
+import { updates, type Pulse } from './stream';
 import {
   Component,
   Input,
@@ -227,7 +228,24 @@ export interface Question {
   uncertain?: boolean;
 }
 export interface AnalysisProgress {
-  stage: 'queued' | 'render' | 'outline' | 'answers' | 'match' | 'extract' | 'figures' | 'validate' | 'score';
+  pulse?: Pulse;
+  stage:
+    | 'read'
+    | 'evidence-check'
+    | 'transcribe'
+    | 'evidence'
+    | 'mark'
+    | 'calculate'
+    | 'prepare'
+    | 'queued'
+    | 'render'
+    | 'outline'
+    | 'answers'
+    | 'match'
+    | 'extract'
+    | 'figures'
+    | 'validate'
+    | 'score';
   done: number;
   total: number;
   detail: string;
@@ -266,6 +284,9 @@ export interface Report {
   comment: string;
 }
 export interface Attempt {
+  grading?: AnalysisProgress;
+  scanWarning?: string;
+  gradingWarning?: string;
   id: string;
   exam: Summary;
   state: Status;
@@ -414,21 +435,40 @@ export class Api {
       this.fail(e);
     }
   }
-  async request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  async request<T>(
+    path: string,
+    method = 'GET',
+    body?: unknown,
+    live?: { signal: AbortSignal; onPulse: (p: Pulse) => void }
+  ): Promise<T> {
     const form = body instanceof FormData;
     let res: Response;
     try {
       res = await fetch('/api' + path, {
         method,
-        headers: form ? { 'X-Judge': '1' } : { 'X-Judge': '1', 'Content-Type': 'application/json' },
+        headers: {
+          'X-Judge': '1',
+          ...(!form && { 'Content-Type': 'application/json' }),
+          ...(live && { Accept: 'text/event-stream' }),
+        },
         body: form ? body : JSON.stringify(body),
         cache: 'no-store',
-        signal: AbortSignal.timeout(
-          form || path.endsWith('/test') || path.endsWith('/calculate') ? 240000 : 20000
-        ),
+        signal: live
+          ? AbortSignal.any([live.signal, AbortSignal.timeout(260000)])
+          : AbortSignal.timeout(
+              form || path.endsWith('/test') || path.endsWith('/calculate') ? 240000 : 20000
+            ),
       });
     } catch {
       throw new Failure(0, '连接中断，请检查网络后重试');
+    }
+    if (live && res.ok && res.headers.get('content-type')?.startsWith('text/event-stream')) {
+      for await (const event of updates<T>(res)) {
+        if (event.error) throw new Failure(event.status || 503, event.error);
+        if (event.pulse) live.onPulse(event.pulse);
+        if (event.result !== undefined) return event.result;
+      }
+      throw new Failure(0, '未收到完整核算结果，请重试。成绩尚未登记。');
     }
     const reply = await res.json().catch(() => ({}));
     if (!res.ok) {

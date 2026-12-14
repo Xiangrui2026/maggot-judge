@@ -1,4 +1,5 @@
 use super::*;
+use crate::checkpoint::Resumable;
 use crate::{db::*, domain::*};
 use sqlx::types::Json as Data;
 
@@ -44,9 +45,9 @@ pub async fn tick(s: &App) -> Result<bool> {
         return Ok(false);
     };
     let result = if j.exam == j.target {
-        analyze(s, &j).await
+        progress::during(&s.db, j.seq, analyze(s, &j)).await
     } else {
-        grade(s, &j).await
+        progress::during(&s.db, j.seq, grade(s, &j)).await
     };
     settle(s, &j, result).await?;
     Ok(true)
@@ -73,7 +74,7 @@ pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
     .bind(analysis)
     .execute(&s.db)
     .await?;
-    let result = grade(s, &job).await;
+    let result = progress::during(&s.db, job.seq, grade(s, &job)).await;
     settle(s, &job, result).await
 }
 
@@ -87,9 +88,12 @@ async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
             .unwrap_or(j.tries);
         if j.exam == j.target {
             sqlx::query("UPDATE analysis_runs SET progress=json_set(progress,'$.error',?),updated=? WHERE exam=? AND job=?")
-              .bind(&err.1).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
+              .bind(&err.message).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
         }
-        if err.0 == StatusCode::SERVICE_UNAVAILABLE && tries < 2 {
+        if j.exam != j.target {
+            sqlx::query("UPDATE grading_runs SET progress=json_set(progress,'$.error',?),updated=? WHERE attempt=? AND job=?").bind(&err.message).bind(now()).bind(&j.target).bind(j.seq).execute(&mut *tx).await?;
+        }
+        if err.can_retry() && tries < 2 {
             sqlx::query("UPDATE jobs SET tries=tries+1,due=? WHERE seq=?")
                 .bind(now() + [10, 45][tries as usize])
                 .bind(j.seq)
@@ -104,7 +108,10 @@ async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
                 "UPDATE attempts SET state='failed',error=?,version=version+1 WHERE id=? AND state='queued'"
             };
             let message = if j.figures_only {
-                format!("{}。原草稿和配图没有改动。", err.context("配图校对").1)
+                format!(
+                    "{}。原草稿和配图没有改动。",
+                    err.context("配图校对").message
+                )
             } else if let Some(previous) = j.previous_draft.as_ref() {
                 sqlx::query("UPDATE exams SET settings=?,paper_source=?,key_source=?,prompt_revision=? WHERE id=? AND state='analyzing'")
                     .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
@@ -118,12 +125,12 @@ async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
                 .await?;
                 format!(
                     "{}。已恢复上次保存的草稿和材料，请重新填写修改内容后重试。",
-                    err.context("试卷解析").1
+                    err.context("试卷解析").message
                 )
             } else if j.exam == j.target {
-                err.context("试卷解析").1
+                err.context("试卷解析").message
             } else {
-                err.1
+                err.message
             };
             sqlx::query(query)
                 .bind(message)
@@ -160,7 +167,7 @@ async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
 }
 async fn analyze(s: &App, j: &Job) -> Result<()> {
     let raw = source(s, j, "paper").await?;
-    let mut previous = if j.figures_only {
+    let previous = if j.figures_only {
         Some(questions(&mut *s.db.acquire().await?, &j.exam).await?)
     } else {
         None
@@ -187,12 +194,14 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     .await
     .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
     let model = s.vault.analysis(&s.db).await?;
-    let mut qs = if let Some(saved) = previous.take() {
+    let mut qs = if let Some(saved) = previous {
+        drop(key_raw);
         saved
     } else {
         let key = papers::images(s, &key_raw)
             .await
             .map_err(|e| e.context("答案 PDF"))?;
+        drop(key_raw);
         let input = ai::AnalysisInput {
             paper: &paper,
             key: &key,
@@ -203,7 +212,6 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
         };
         run.process(model.as_ref(), input).await?
     };
-    drop(key_raw);
     if let Some(m) = model.planner() {
         run.align(
             placement::Task {
@@ -250,10 +258,12 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     } else if e.settings.scaled() {
         run.progress("score", "按教师的折算规则进行满分试算", 0, 1)
             .await?;
-        validate_scale(s, &e.settings, &qs)
-            .await
-            .err()
-            .map(|e| format!("满分试算未通过 · {}。请检查总分折算规则后重新解析。", e.1))
+        validate_scale(s, &e.settings, &qs).await.err().map(|e| {
+            format!(
+                "满分试算未通过 · {}。请检查总分折算规则后重新解析。",
+                e.message
+            )
+        })
     } else {
         None
     };
@@ -330,27 +340,32 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
         vec![]
     };
     let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
+    let run = grading::Run::start(&s.db, &j.exam, &j.target, j.seq, &qs, &sheet).await?;
+    run.progress("prepare", "校验答卷和评分规则", 0, 1).await?;
     let mut answers = a.answers.0;
     let written = qs.iter().filter(|q| q.written()).count();
     // Cache recognition separately so grading retries cannot change the scan.
     if a.imported && a.objective.is_none() {
+        let mut warning = None;
         answers = if written == qs.len() {
             Answers::new()
         } else {
-            s.vault
-                .recognition(&s.db)
-                .await?
-                .read(&qs, &sheet)
+            let reader = s.vault.recognition(&s.db).await?;
+            let scan = run
+                .scan(reader.as_ref(), &qs, &sheet)
                 .await
-                .map_err(|e| e.context("识别客观题"))?
+                .map_err(|e| e.context("识别客观题"))?;
+            warning = scan.warning;
+            scan.answers
         };
         check(
             answers.len() == qs.len() - written,
             "答题卡识别不完整，请核对后重试或手工登分",
         )?;
         let score = objective(&qs, &answers)?;
-        sqlx::query("UPDATE attempts SET answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
+        sqlx::query("UPDATE attempts SET scan_warning=?,answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(warning).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
     }
+    let mut grading_warning = a.grading_warning;
     let marks = if let Some(marks) = a.proposed {
         marks.0
     } else if written > 0 {
@@ -369,24 +384,27 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
                 })
                 .collect()
         } else {
-            let (labels, images) = figures::grading_images(s, &j.exam, &qs).await?;
-            s.vault
-                .grading(&s.db)
-                .await?
-                .grade(&qs, &sheet, (&labels, &images))
+            let model = s.vault.grading(&s.db).await?;
+            let draft = run
+                .written(model.as_ref(), &qs, &sheet)
                 .await
-                .map_err(|e| e.context("主观题评分"))?
+                .map_err(|e| e.context("主观题评分"))?;
+            grading_warning = draft.warning;
+            draft.marks
         }
     } else {
         Marks::new()
     };
     subjective(&qs, &marks).map_err(|e| e.context("主观题评分"))?;
-    sqlx::query("UPDATE attempts SET proposed=? WHERE id=? AND state='queued'")
+    sqlx::query("UPDATE attempts SET proposed=?,grading_warning=? WHERE id=? AND state='queued'")
         .bind(Data(&marks))
+        .bind(grading_warning)
         .bind(&j.target)
         .execute(&s.db)
         .await?;
     let calculation = if e.settings.scaled() {
+        run.progress("calculate", "核对折算、分项合计和满分上限", 0, 1)
+            .await?;
         let (_, _, rows) = breakdown(&qs, &answers, &marks)?;
         Some(Data(
             s.vault
@@ -401,6 +419,10 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
     };
     let mut tx = write(s).await?;
     sqlx::query("UPDATE attempts SET calculation=?,state='review',version=version+1,error=NULL WHERE id=? AND state='queued'").bind(calculation).bind(&j.target).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM grading_runs WHERE attempt=?")
+        .bind(&j.target)
+        .execute(&mut *tx)
+        .await?;
     done(&mut tx, j.seq).await?;
     tx.commit().await?;
     Ok(())

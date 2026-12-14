@@ -179,8 +179,12 @@ export class Admin {
   async probe(m: Model) {
     this.testing = m.id;
     try {
-      await this.api.post('/admin/models/' + m.id + '/test');
-      this.api.note('模型连接成功');
+      const result = await this.api.post<{ streamed: boolean }>('/admin/models/' + m.id + '/test');
+      this.api.note(
+        result.streamed
+          ? '模型连接成功，已收到流式响应'
+          : '模型连接成功，但接口仅返回了普通 JSON，请检查流式设置'
+      );
     } catch (e) {
       this.api.fail(e);
     } finally {

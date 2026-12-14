@@ -1,6 +1,7 @@
+import { describePulse } from './stream';
 import { RichView } from './rich-view';
 import { RichEdit } from './rich-edit';
-import { Component, inject } from '@angular/core';
+import { Component, inject, ChangeDetectorRef } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink, Router } from '@angular/router';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -42,6 +43,7 @@ import {
   templateUrl: './review.html',
 })
 export class Review {
+  private changes = inject(ChangeDetectorRef);
   api = inject(Api);
   route = inject(ActivatedRoute);
   router = inject(Router);
@@ -50,6 +52,9 @@ export class Review {
   stamp = stamp;
   calc?: Calculation;
   token = '';
+  calculating = '';
+  private previewRequest?: AbortController;
+  private gone = false;
   edited = 0;
   timer = 0;
   issue = '';
@@ -67,6 +72,7 @@ export class Review {
   async load() {
     try {
       const a = await this.api.get<Attempt>(this.path);
+      if (this.gone) return;
       for (const [i, q] of a.questions.entries()) {
         this.marks[i + 1] = structuredClone(
           a.reviewed?.[i + 1] ||
@@ -106,6 +112,8 @@ export class Review {
   }
   schedule() {
     this.edited++;
+    this.previewRequest?.abort();
+    this.calculating = '';
     this.calc = undefined;
     this.token = '';
     this.issue = '';
@@ -113,12 +121,14 @@ export class Review {
     if (this.a?.rules) this.timer = window.setTimeout(() => this.preview(false), 1400);
   }
   ngOnDestroy() {
+    this.gone = true;
+    this.previewRequest?.abort();
     this.edited++;
     clearTimeout(this.timer);
   }
   async preview(open: boolean) {
     clearTimeout(this.timer);
-    if (!this.a || this.busy) return;
+    if (this.gone || !this.a || this.busy) return;
     const invalid = this.a.questions.findIndex((q, i) => {
       const p = this.marks[i + 1].points;
       return p == null || p < 0 || p > q.points;
@@ -132,9 +142,21 @@ export class Review {
     this.issue = '';
     try {
       if (this.a.rules && !this.token) {
-        const result = await this.api.post<{ calculation: Calculation; token: string }>(
+        this.previewRequest = new AbortController();
+        this.calculating = '正在核算…';
+        const result = await this.api.request<{ calculation: Calculation; token: string }>(
           this.path.replace('/review', '/calculate'),
-          this.payload
+          'POST',
+          this.payload,
+          {
+            signal: this.previewRequest.signal,
+            onPulse: (p) => {
+              if (this.gone) return;
+              this.changes.markForCheck();
+              if (seq === this.edited)
+                this.calculating = describePulse(p) + (p.bytes ? ' · ' + p.bytes + ' 字节' : '');
+            },
+          }
         );
         if (seq !== this.edited) return;
         this.token = result.token;
@@ -145,10 +167,9 @@ export class Review {
       if (seq === this.edited) this.issue = this.api.message(e);
     } finally {
       this.busy = false;
-      if (seq !== this.edited && this.a?.rules) {
-        clearTimeout(this.timer);
-        this.timer = window.setTimeout(() => this.preview(false), 600);
-      }
+      if (!this.gone) this.changes.markForCheck();
+      this.previewRequest = undefined;
+      this.calculating = '';
     }
   }
   async save() {

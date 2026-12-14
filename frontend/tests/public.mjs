@@ -39,6 +39,7 @@ try {
     '/api/exams/unavailable/figures/unavailable': 401,
     '/api/exams/unavailable/pages/1': 401,
     '/api/exams/unavailable/results': 401,
+    '/api/exams/unavailable/progress': 401,
     '/api/bank': 401,
     '/api/shiku': 401,
   })) {

@@ -2,16 +2,21 @@ mod agent;
 mod ai;
 mod attempts;
 mod auth;
+mod checkpoint;
 mod db;
 mod domain;
 mod endpoints;
+mod error;
 mod exams;
+use error::{Error, check};
 mod figures;
 mod fixture;
+mod grading;
 mod graphics;
 mod layout;
 mod papers;
 mod placement;
+mod progress;
 mod prompts;
 mod stream;
 mod vault;
@@ -36,58 +41,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, Error>;
 type Reply = Result<Json<Value>>;
-#[derive(Debug)]
-struct Error(StatusCode, String);
-impl Error {
-    fn context(self, stage: &str) -> Self {
-        Self(self.0, format!("{stage} · {}", self.1))
-    }
-    fn bad(m: impl Into<String>) -> Self {
-        Self(StatusCode::UNPROCESSABLE_ENTITY, m.into())
-    }
-    fn denied() -> Self {
-        Self(StatusCode::FORBIDDEN, "没有操作权限".into())
-    }
-    fn login() -> Self {
-        Self(
-            StatusCode::UNAUTHORIZED,
-            "请重新登录，已保存的答案会保留".into(),
-        )
-    }
-    fn missing() -> Self {
-        Self(StatusCode::NOT_FOUND, "未找到记录或无权访问".into())
-    }
-    fn conflict(msg: &str) -> Self {
-        Self(StatusCode::CONFLICT, msg.into())
-    }
-    fn unavailable(msg: &str) -> Self {
-        Self(StatusCode::SERVICE_UNAVAILABLE, msg.into())
-    }
-}
-impl From<sqlx::Error> for Error {
-    fn from(e: sqlx::Error) -> Self {
-        if matches!(e, sqlx::Error::RowNotFound) {
-            return Self::missing();
-        }
-        if let Some(db) = e.as_database_error() {
-            if db.is_unique_violation() {
-                return Self::conflict("已存在相同记录，请刷新查看");
-            }
-            eprintln!("database operation failed, code={:?}", db.code());
-        } else {
-            eprintln!("database operation failed")
-        }
-        Self::unavailable("数据库暂时不可用，请稍后重试")
-    }
-}
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
-        (self.0, Json(json!({"error":self.1}))).into_response()
-    }
-}
-fn check(ok: bool, msg: &str) -> Result<()> {
-    if ok { Ok(()) } else { Err(Error::bad(msg)) }
-}
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -189,6 +142,7 @@ fn router(s: App) -> Router {
         .route("/api/exams/{id}/retry", upload(post(exams::retry)))
         .route("/api/exams/{id}/realign", post(exams::realign))
         .route("/api/exams/{id}/manage", get(exams::manage))
+        .route("/api/exams/{id}/progress", get(progress::events))
         .route("/api/exams/{id}/start", post(attempts::start))
         .route("/api/exams/{id}/results", get(attempts::results))
         .route("/api/exams/{id}/import", upload(post(attempts::import)))
@@ -276,9 +230,9 @@ async fn main() -> anyhow::Result<()> {
         rendering: tokio::sync::Semaphore::new(2),
     });
     if env::args().nth(1).as_deref() == Some("--ai-smoke") {
-        return fixture::smoke(&s)
+        return progress::diagnose(fixture::smoke(&s))
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e.1));
+            .map_err(|e| anyhow::anyhow!("{}", e.message));
     }
     let listener = tokio::net::TcpListener::bind(if dev {
         "127.0.0.1:8090"

@@ -1,7 +1,8 @@
+import { describePulse } from './stream';
 import { RichEdit } from './rich-edit';
 import { NzQRCodeModule } from 'ng-zorro-antd/qr-code';
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, inject, OnDestroy } from '@angular/core';
+import { Component, inject, NgZone, ChangeDetectorRef, OnDestroy } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink, ActivatedRoute } from '@angular/router';
 import { NzAlertModule } from 'ng-zorro-antd/alert';
@@ -19,7 +20,20 @@ import { NzSwitchModule } from 'ng-zorro-antd/switch';
 import { NzStepsModule } from 'ng-zorro-antd/steps';
 import { NzTableModule } from 'ng-zorro-antd/table';
 import { NzTabsModule } from 'ng-zorro-antd/tabs';
-import { Icon, Api, Exam, Settings, Attempt, stamp, stage, statuses, total, data, PdfViewer } from './ui';
+import {
+  Icon,
+  Api,
+  Exam,
+  Settings,
+  Attempt,
+  AnalysisProgress,
+  stamp,
+  stage,
+  statuses,
+  total,
+  data,
+  PdfViewer,
+} from './ui';
 import { Editor } from './editor';
 type Slot = 'paper' | 'key';
 interface Render {
@@ -64,6 +78,8 @@ interface Batch {
   templateUrl: './manage.html',
 })
 export class Manage implements OnDestroy {
+  private zone = inject(NgZone);
+  private changes = inject(ChangeDetectorRef);
   api = inject(Api);
   router = inject(Router);
   route = inject(ActivatedRoute);
@@ -79,6 +95,7 @@ export class Manage implements OnDestroy {
   busy = false;
   gone = false;
   timer = 0;
+  private events?: EventSource;
   preview: Slot | null = null;
   renders: Render[] = [];
   shikuError = '';
@@ -115,9 +132,17 @@ export class Manage implements OnDestroy {
   fix = false;
   shareUrl = location.origin + '/exam/' + this.id;
   action: '' | 'publish' | 'remove' | 'withdraw' | 'import' | 'duplicate' | 'realign' = '';
+  describePulse = describePulse;
   phases = {
     figures: '逐页校对配图',
-    queued: '等待解析',
+    read: '识别答题卡',
+    evidence: '定位作答',
+    mark: '主观题阅卷',
+    calculate: '分数折算',
+    prepare: '读取答卷',
+    queued: '排队中',
+    'evidence-check': '复查未匹配作答',
+    transcribe: '转录跨页作答',
     render: '读取原始材料',
     outline: '建立试卷索引',
     answers: '定位参考答案',
@@ -151,7 +176,7 @@ export class Manage implements OnDestroy {
     return (this.exam?.attempts || []).filter(
       (a) =>
         a.name.toLowerCase().includes(this.query.toLowerCase()) &&
-        (!this.pendingOnly || ['review', 'failed'].includes(a.state))
+        (!this.pendingOnly || ['queued', 'review', 'failed'].includes(a.state))
     );
   }
   get ranking() {
@@ -182,6 +207,62 @@ export class Manage implements OnDestroy {
   ngOnDestroy() {
     this.gone = true;
     clearTimeout(this.timer);
+    this.stopEvents();
+  }
+  private stopEvents() {
+    this.events?.close();
+    this.events = undefined;
+  }
+  private follow(e: Exam) {
+    if (
+      e.state !== 'analyzing' &&
+      !(e.state === 'published' && e.attempts.some((a) => a.state === 'queued'))
+    ) {
+      this.stopEvents();
+      return;
+    }
+    if (this.events || typeof EventSource === 'undefined') return;
+    const feed = new EventSource('/api' + this.url + '/progress');
+    this.events = feed;
+    // EventSource is not consistently patched by Zone.js across browsers.
+    feed.onmessage = (event) =>
+      this.zone.run(() => {
+        if (this.gone || !this.exam || this.events !== feed) return;
+        const p = JSON.parse(event.data) as {
+          state: string;
+          version: number;
+          analysis?: AnalysisProgress;
+          sheets?: Record<string, AnalysisProgress>;
+        };
+        if (
+          this.exam.state !== p.state ||
+          (this.exam.state === 'analyzing' && this.exam.version !== p.version)
+        ) {
+          this.stopEvents();
+          void this.load(true);
+          return;
+        }
+        if (p.analysis) this.exam.analysis = p.analysis;
+        if (p.sheets) {
+          let finished = false;
+          for (const row of this.exam.attempts) {
+            if (row.state === 'queued' && !p.sheets[row.id]) finished = true;
+            row.grading = p.sheets[row.id];
+          }
+          if (finished) {
+            this.stopEvents();
+            void this.load();
+          }
+        }
+        this.changes.markForCheck();
+      });
+    feed.onerror = () =>
+      this.zone.run(() => {
+        if (this.events !== feed || this.gone) return;
+        this.stopEvents();
+        clearTimeout(this.timer);
+        this.timer = window.setTimeout(() => this.load(), 3800);
+      });
   }
   async load(first = false) {
     clearTimeout(this.timer);
@@ -204,13 +285,21 @@ export class Manage implements OnDestroy {
       else this.exam.attempts = e.attempts;
       this.error = '';
       if (e.state === 'analyzing' || (e.state === 'published' && this.tab >= 2))
-        this.timer = window.setTimeout(() => this.load(), e.state === 'analyzing' ? 3600 : 12000);
+        this.timer = window.setTimeout(
+          () => this.load(),
+          this.events ? 45000 : e.state === 'analyzing' ? 6800 : 14000
+        );
+      this.follow(e);
     } catch (e) {
       this.error = this.api.message(e);
-      if (!this.gone && this.exam?.state === 'analyzing')
+      if (
+        !this.gone &&
+        (this.exam?.state === 'analyzing' || this.exam?.attempts.some((a) => a.state === 'queued'))
+      )
         this.timer = window.setTimeout(() => this.load(), 6000);
     } finally {
       this.loading = false;
+      if (!this.gone) this.changes.markForCheck();
     }
   }
   async shiku() {

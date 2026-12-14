@@ -148,6 +148,16 @@
             <b>{{ a.done }} / {{ a.total }} {{ a.stage === 'extract' ? '题' : '页' }}</b>
           </div>
         }
+        @if (a.pulse; as p) {
+          @if (!a.error && a.stage !== 'queued') {
+            <div class="processing-pulse row wrap">
+              <span class="badge" data-status="待处理">{{ describePulse(p) }}</span>
+              @if (p.bytes > 0) {
+                <span class="muted small">本次已接收 {{ p.bytes }} 字节正文</span>
+              }
+            </div>
+          }
+        }
         @if (a.error || a.due > api.now()) {
           <nz-alert
             nzType="warning"
@@ -349,7 +359,7 @@
             <mj-i n="search" /><input nz-input type="search" placeholder="搜索考生" [(ngModel)]="query" />
           </div>
           <div class="row">
-            <nz-switch [(ngModel)]="pendingOnly" />只看待处理
+            <nz-switch [(ngModel)]="pendingOnly" />只看阅卷中和待处理
             <button nz-button aria-label="刷新" (click)="load()"><mj-i n="refresh" /></button>
           </div>
         </div>
@@ -378,7 +388,49 @@
                 <td>{{ a.imported ? '扫描卷' : '在线' }}</td>
                 <td>{{ a.submitted ? stamp(a.submitted) : '—' }}</td>
                 <td>
-                  <span class="badge" [attr.data-status]="statuses[a.state]">{{ statuses[a.state] }}</span>
+                  @if (a.grading?.stage === 'queued') {
+                    <span class="badge" data-status="待处理">排队中</span>
+                  } @else {
+                    <span class="badge" [attr.data-status]="statuses[a.state]">{{ statuses[a.state] }}</span>
+                  }
+                  @if (a.grading; as p) {
+                    @if (p.stage !== 'queued') {
+                      <div class="mark-progress" aria-live="polite">
+                        <b
+                          >{{ phases[p.stage] || '排队中' }}
+                          @if (p.total > 1) {
+                            · {{ p.done }} / {{ p.total }}
+                          }
+                        </b>
+                        @if (p.total > 1) {
+                          <progress
+                            [value]="p.done"
+                            [max]="p.total"
+                            [attr.aria-label]="phases[p.stage]"
+                          ></progress>
+                        }
+                        @if (p.detail) {
+                          <span>{{ p.detail }}</span>
+                        }
+                        @if (p.error) {
+                          <span class="warn"
+                            >{{ p.error }} ·
+                            {{ p.due > api.now() ? stamp(p.due) + ' 自动重试' : '准备重试' }}</span
+                          >
+                        } @else if (p.pulse; as pulse) {
+                          <span
+                            >{{ describePulse(pulse) }}
+                            @if (pulse.bytes) {
+                              · {{ pulse.bytes }} 字节
+                            }
+                          </span>
+                        }
+                      </div>
+                    }
+                  }
+                  @if ((a.scanWarning || a.gradingWarning) && a.state === 'review') {
+                    <div class="warn small">有作答需要核对</div>
+                  }
                 </td>
                 <td>{{ a.objective ?? '—' }}</td>
                 <td>{{ a.score ?? '—' }}</td>

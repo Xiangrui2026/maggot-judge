@@ -881,7 +881,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
                 "pages" => {
                     self.indexes.fetch_add(1, SeqCst);
                     if self.split.swap(false, SeqCst) {
-                        return Err(Error::unavailable("HTTP 504"));
+                        return Err(Error::batch("HTTP 504"));
                     }
                     Ok(json!(groups[0].1.iter().map(|v|json!({"page":v[0],"summary":"原始页码与题号","figures":if v[0]==9{1}else{0}})).collect::<Vec<_>>()))
                 }
@@ -903,7 +903,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
                         assert_eq!(groups.len(), 1);
                         assert_eq!(data["answer_fragments"].as_array().unwrap().len(), 2);
                     } else if n == 7 {
-                        return Err(Error::unavailable("上游超时 HTTP 504"));
+                        return Err(Error::batch("上游超时 HTTP 504"));
                     }
                     Ok(
                         json!([{"kind":"written","page":n,"points":10,"rubric":"评分说明","text":format!("第 {n} 题")}]),
@@ -954,7 +954,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         .await
         .unwrap();
     let e = run.process(&model, input).await.unwrap_err();
-    assert!(e.1.contains("限流") && e.1.contains("第 4"));
+    assert!(e.message.contains("限流") && e.message.contains("第 4"));
     let review = t
         .get(
             "teacher",
@@ -1180,3 +1180,4 @@ async fn realign_only_on_own_unpublished_copy_preserves_other_material() {
         exam["version"]
     );
 }
+mod live_grading;

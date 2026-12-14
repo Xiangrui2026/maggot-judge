@@ -31,9 +31,11 @@ npm.cmd start
 
 ## 模型与权限
 
-[模型接口](backend/src/ai.rs)分为 Analysis（试卷解析）、Recognition（扫描答题卡识别）、Grading（主观题评分）和 Calculator（Markdown 成绩折算）。客观题按题目规则在 Rust 中计分，分数以百分之一分为单位存储。主观题、扫描卷和自定义折算需要教师复核。成绩修改保留历史记录。
+后台可分别选择试卷解析、答题卡识别、主观题评分和 Markdown 成绩折算模型。[模型接口](backend/src/ai.rs)把文档处理、试卷结构和成绩折算与服务商协议隔离。客观题按题目规则在 Rust 中计分，分数以百分之一分为单位存储。主观题、扫描卷和自定义折算需要教师复核。成绩修改保留历史记录。
 
-长卷由[分批解析模块](backend/src/agent.rs)处理。模型只接收指定页面或目录，无权访问文件系统、数据库或任意工具。处理结果按输入指纹暂存，失败时可缩小批次继续。[统一服务商适配层](backend/src/ai/provider.rs)为所有任务开启流式请求，支持[OpenAI 与 Anthropic 的流式事件](backend/src/stream.rs)，可识别普通 JSON 回包。解析后逐页执行[图片定位与独立校对](backend/src/placement.rs)，裁框与原始像素处理见[图像模块](backend/src/graphics.rs)。
+[服务商适配层](backend/src/ai/provider.rs)统一请求流式输出。[响应解码器](backend/src/stream.rs)支持 OpenAI Chat Completions、DeepSeek、兼容网关和 Anthropic Messages。若网关直接返回完整 JSON，管理员可在连接测试中看到实际响应模式。接口明确拒绝流式参数时不会静默重发。
+
+[试卷解析](backend/src/agent.rs)、[配图校对](backend/src/placement.rs)、[答卷索引](backend/src/grading/index.rs)共用[分批与断点保存](backend/src/checkpoint.rs)。[主观题评分](backend/src/grading/marking.rs)逐题调用，按作答页取证。题目裁框与像素处理见[图像模块](backend/src/graphics.rs)。教师通过[进度接口](backend/src/progress.rs)接收处理阶段、完成量和连接状态。详见[流式处理与故障恢复](docs/streaming.md)。
 
 通过 OIDC 授权码与 PKCE 登录。受保护的请求会校验 IAM 会话与当前角色。只有布尔属性 `iam-teacher` 为真的用户能创建考试。仅通过双因素验证的最高管理员可分配模型、更新 API Key 和编辑[解析系统提示词](backend/src/analysis-default.md)。支持内置服务和公网 HTTPS 的 OpenAI 兼容服务，详见[配置说明](docs/guide.md#自定义-openai-兼容服务)。
 

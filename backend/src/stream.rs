@@ -7,23 +7,23 @@ const MAX_WIRE: usize = 32 * 1024 * 1024;
 
 pub fn transport(e: reqwest::Error) -> Error {
     if e.is_timeout() {
-        Error::unavailable("模型响应超时，请检查网关超时设置或换用响应更快的模型")
+        Error::batch("模型响应超时，请检查网关超时设置或换用响应更快的模型")
     } else if e.is_connect() {
         Error::unavailable("无法连接模型服务，请核对地址和网络")
     } else {
-        Error::unavailable("读取模型响应时连接中断")
+        Error::batch("读取模型响应时连接中断")
     }
 }
 pub fn complete(reason: &str) -> Result<()> {
     match reason {
         "stop" | "end_turn" => Ok(()),
-        "length" | "max_tokens" => Err(Error::bad(
-            "模型已达到输出长度限制，请减少单次解析内容或调整模型上限",
-        )),
+        "length" | "max_tokens" => {
+            Err(Error::bad("模型已达到输出长度限制，请减少单次解析内容或调整模型上限").with_split())
+        }
         "content_filter" => Err(Error::bad(
             "模型的内容策略阻止了本次请求，请核对文件或更换模型",
         )),
-        _ => Err(Error::unavailable("模型响应提前结束，未收到完整结果")),
+        _ => Err(Error::batch("模型响应提前结束，未收到完整结果")),
     }
 }
 fn invalid() -> Error {
@@ -46,33 +46,41 @@ struct Decoder {
     anthropic: bool,
     wire: usize,
     buffer: Vec<u8>,
+    scanned: usize,
     event: Vec<u8>,
     content: String,
     stop: bool,
     done: bool,
     is_sse: Option<bool>,
 }
+fn size_ok(ok: bool, msg: &str) -> Result<()> {
+    check(ok, msg).map_err(Error::with_split)
+}
 impl Decoder {
-    fn push(&mut self, chunk: &[u8]) -> Result<()> {
+    fn push(&mut self, mut chunk: &[u8]) -> Result<()> {
         self.wire += chunk.len();
-        check(self.wire <= MAX_WIRE, "模型响应过大，请减少单批题量")?;
-        self.buffer.extend_from_slice(chunk);
+        size_ok(self.wire <= MAX_WIRE, "模型响应过大，请减少单批题量")?;
         if self.is_sse.is_none() {
-            let Some(first) = self
-                .buffer
+            let Some(start) = chunk
                 .iter()
-                .find(|b| !b.is_ascii_whitespace() && !matches!(b, 0xef | 0xbb | 0xbf))
+                .position(|b| !b.is_ascii_whitespace() && !matches!(b, 0xef | 0xbb | 0xbf))
             else {
                 return Ok(());
             };
-            self.is_sse = Some(!matches!(first, b'{' | b'['));
+            // A gateway may split its UTF-8 BOM across several reads.
+            chunk = &chunk[start..];
+            self.is_sse = Some(!matches!(chunk[0], b'{' | b'['));
         }
+        self.buffer.extend_from_slice(chunk);
         if self.is_sse == Some(false) {
-            return check(self.buffer.len() <= MAX_TEXT, "模型响应过长");
+            return size_ok(self.buffer.len() <= MAX_TEXT, "模型响应过长");
         }
         let mut start = 0;
-        while let Some(n) = self.buffer[start..].iter().position(|b| *b == b'\n') {
-            let end = start + n;
+        // A large event can arrive one byte at a time. Do not rescan a partial line.
+        for end in self.scanned..self.buffer.len() {
+            if self.buffer[end] != b'\n' {
+                continue;
+            }
             let line = self.buffer[start..end]
                 .strip_suffix(b"\r")
                 .unwrap_or(&self.buffer[start..end]);
@@ -92,7 +100,8 @@ impl Decoder {
             }
         }
         self.buffer.drain(..start);
-        check(
+        self.scanned = self.buffer.len();
+        size_ok(
             self.buffer.len() + self.event.len() <= MAX_TEXT,
             "模型的单条流式消息过长",
         )
@@ -131,10 +140,10 @@ impl Decoder {
                     }
                 }
                 "message_stop" => self.done = true,
-                "error" => return Err(Error::unavailable("模型流式响应中断，请重新处理当前步骤")),
+                "error" => return Err(Error::batch("模型流式响应中断，请重新处理当前步骤")),
                 _ => {}
             }
-            return check(self.content.len() <= MAX_TEXT, "模型输出超过限制");
+            return size_ok(self.content.len() <= MAX_TEXT, "模型输出超过限制");
         }
         let Some(choice) = value["choices"].as_array().and_then(|c| c.first()) else {
             return Ok(());
@@ -146,7 +155,7 @@ impl Decoder {
                 extract(&choice["delta"]["content"], &mut self.content)
             }
         }
-        check(self.content.len() <= MAX_TEXT, "模型输出超过限制")?;
+        size_ok(self.content.len() <= MAX_TEXT, "模型输出超过限制")?;
         if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
             complete(reason)?;
             self.stop = true;
@@ -159,7 +168,7 @@ impl Decoder {
                 self.push(b"\n\n")?;
             }
             if (self.anthropic && !(self.stop && self.done)) || (!self.stop && !self.done) {
-                return Err(Error::unavailable("模型流式响应中断，未收到结束标记"));
+                return Err(Error::batch("模型流式响应中断，未收到结束标记"));
             }
         } else {
             let bytes = self
@@ -185,18 +194,34 @@ impl Decoder {
         Ok(self.content)
     }
 }
-pub async fn receive(mut res: reqwest::Response, anthropic: bool) -> Result<String> {
+/// The wire format is reported separately so a gateway ignoring stream=true
+/// cannot pass an administrator's streaming capability check unnoticed.
+pub struct Received {
+    pub text: String,
+    pub streamed: bool,
+}
+pub async fn receive(mut res: reqwest::Response, anthropic: bool) -> Result<Received> {
     let mut d = Decoder {
         anthropic,
         ..Default::default()
     };
+    let mut last = None;
     while let Some(chunk) = res.chunk().await.map_err(transport)? {
         d.push(&chunk)?;
+        if d.is_sse == Some(true)
+            && last.is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(3))
+        {
+            progress::pulse("receiving", true, d.content.len()).await;
+            last = Some(std::time::Instant::now());
+        }
         if d.done || (!d.anthropic && d.stop) {
             break;
         }
     }
-    d.finish()
+    let streamed = d.is_sse == Some(true);
+    let text = d.finish()?;
+    progress::pulse("received", streamed, text.len()).await;
+    Ok(Received { text, streamed })
 }
 #[cfg(test)]
 mod tests {
@@ -216,6 +241,21 @@ mod tests {
                 d.push(chunk).unwrap();
             }
             assert_eq!(d.finish().unwrap(), "{\"text\":\"化学\"}");
+        }
+    }
+    #[test]
+    fn fragmented_bom_and_long_utf8_events() {
+        let expected = "化学结构式".repeat(4000);
+        let event = format!(
+            "\u{feff}  data: {}\r\n\r\n",
+            json!({"choices":[{"delta":{"content":&expected},"finish_reason":"stop"}]})
+        );
+        for n in [1, 2, 3, 13, 129, 8192] {
+            let mut decoder = Decoder::default();
+            for chunk in event.as_bytes().chunks(n) {
+                decoder.push(chunk).unwrap();
+            }
+            assert_eq!(decoder.finish().unwrap(), expected);
         }
     }
     #[test]
@@ -261,7 +301,7 @@ mod tests {
             limit
                 .push(b"data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n")
                 .unwrap_err()
-                .1
+                .message
                 .contains("长度")
         );
     }

@@ -247,7 +247,7 @@ pub fn validate_questions(q: &[Question]) -> Result<()> {
     check((1..=200).contains(&q.len()), "请设置 1–200 道题")?;
     for (i, item) in q.iter().enumerate() {
         item.validate()
-            .map_err(|e| Error::bad(format!("第 {} 题 · {}", i + 1, e.1)))?;
+            .map_err(|e| Error::bad(format!("第 {} 题 · {}", i + 1, e.message)))?;
     }
     check(
         serde_json::to_vec(q).unwrap().len() <= 1_500_000,
@@ -265,6 +265,14 @@ pub fn objective(q: &[Question], answers: &Answers) -> Result<i64> {
     }
     Ok(score)
 }
+impl Mark {
+    pub fn valid_for(&self, item: &Question) -> bool {
+        item.written()
+            && valid_points(self.points)
+            && self.points <= item.points
+            && self.comment.len() <= 6000
+    }
+}
 pub fn subjective(q: &[Question], marks: &Marks) -> Result<i64> {
     check(
         marks.len() == q.iter().filter(|v| v.written()).count(),
@@ -275,13 +283,7 @@ pub fn subjective(q: &[Question], marks: &Marks) -> Result<i64> {
         let item = q
             .get(n.wrapping_sub(1) as usize)
             .ok_or_else(|| Error::bad("题号有误"))?;
-        check(
-            item.written()
-                && valid_points(m.points)
-                && m.points <= item.points
-                && m.comment.len() <= 6000,
-            "请检查评分、题号及评语长度",
-        )?;
+        check(m.valid_for(item), "请检查评分、题号及评语长度")?;
         score += cents(m.points);
     }
     Ok(score)

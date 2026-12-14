@@ -283,8 +283,9 @@ pub async fn calculate(
     State(s): State<App>,
     u: User,
     Path(aid): Path<String>,
+    headers: HeaderMap,
     Json(v): Json<Review>,
-) -> Reply {
+) -> Result<Response> {
     let mut read = s.db.begin().await?;
     let a = attempt(&mut read, &aid).await?;
     let e = exam(&mut read, &a.exam).await?;
@@ -306,30 +307,33 @@ pub async fn calculate(
         .or(a.proposed)
         .unwrap_or_else(|| Data(Marks::new()));
     let same = breakdown(&qs, &a.answers, &prior).is_ok_and(|(_, _, old)| old == rows);
-    let calc = match a.calculation {
-        Some(calc) if same => calc.0,
-        _ => s
-            .vault
-            .calculator(&s.db)
-            .await?
-            .calculate(&e.settings, &rows)
-            .await
-            .map_err(|e| e.context("成绩折算"))?,
-    };
-    calc.validate(&e.settings)?;
-    let token = id();
-    let mut tx = write(&s).await?;
-    attempt(&mut tx, &aid).await?.check_version(v.version)?;
-    sqlx::query("INSERT OR REPLACE INTO calculations VALUES(?,?,?,?,?)")
-        .bind(&aid)
-        .bind(v.version)
-        .bind(fingerprint(&v))
-        .bind(&token)
-        .bind(Data(&calc))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(Json(json!({"calculation":calc,"token":token})))
+    progress::preview(&headers, async move {
+        let calc = match a.calculation {
+            Some(calc) if same => calc.0,
+            _ => s
+                .vault
+                .calculator(&s.db)
+                .await?
+                .calculate(&e.settings, &rows)
+                .await
+                .map_err(|e| e.context("成绩折算"))?,
+        };
+        calc.validate(&e.settings)?;
+        let token = id();
+        let mut tx = write(&s).await?;
+        attempt(&mut tx, &aid).await?.check_version(v.version)?;
+        sqlx::query("INSERT OR REPLACE INTO calculations VALUES(?,?,?,?,?)")
+            .bind(&aid)
+            .bind(v.version)
+            .bind(fingerprint(&v))
+            .bind(&token)
+            .bind(Data(&calc))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Json(json!({"calculation":calc,"token":token})))
+    })
+    .await
 }
 pub async fn review(
     State(s): State<App>,
@@ -374,6 +378,10 @@ pub async fn review(
     .bind(&calculation)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM grading_runs WHERE attempt=?")
+        .bind(&aid)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE attempts SET state='graded',score=?,objective=?,answers=?,reviewed=?,calculation=?,version=version+1,error=NULL WHERE id=?")
  .bind(total).bind(points).bind(Data(v.answers)).bind(Data(v.marks)).bind(calculation).bind(&aid).execute(&mut *tx).await?;
     tx.commit().await?;

@@ -106,7 +106,7 @@ impl Vault {
         }
         Ok(Box::new(self.model(db, "analyze", None).await?))
     }
-    pub async fn recognition(&self, db: &SqlitePool) -> Result<Box<dyn ai::Recognition>> {
+    pub async fn recognition(&self, db: &SqlitePool) -> Result<Box<dyn ai::DocumentModel>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
@@ -120,7 +120,7 @@ impl Vault {
         }
         Ok(Box::new(self.model(db, "calculate", None).await?))
     }
-    pub async fn grading(&self, db: &SqlitePool) -> Result<Box<dyn ai::Grading>> {
+    pub async fn grading(&self, db: &SqlitePool) -> Result<Box<dyn ai::DocumentModel>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
@@ -267,8 +267,8 @@ pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
 }
 pub async fn probe(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
     admin(&u)?;
-    s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
-    Ok(Json(json!({"ok":true})))
+    let streamed = s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
+    Ok(Json(json!({"ok":true, "streamed":streamed})))
 }
 
 #[cfg(test)]

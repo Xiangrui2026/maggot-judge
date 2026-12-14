@@ -104,19 +104,43 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         &pdf(&["1. My answer: B", "2. Divide both sides by 2. x = 6/2 = 3."]),
     )
     .await?;
-    let mut q = s
-        .vault
-        .analysis(&s.db)
-        .await?
-        .analyze(crate::ai::AnalysisInput {
-            paper: &paper,
-            key: &key,
-            scoring: "第 1 题 2 分，第 2 题 5 分",
-            note: "第 1 题的两个选项都是图片，按从左到右保留两张图。第 2 题表格抄录为 Markdown 表格并用原表插图备查。保留原英文。",
-            system: crate::prompts::DEFAULT,
-            layout: &layout,
-        })
+    // Exercise the real checkpointed recognition and marking path without
+    // creating users, attempts or jobs in the operator's database.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
         .await?;
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .map_err(|_| crate::Error::bad("创建临时测试库失败"))?;
+    sqlx::query("INSERT INTO exams(id, owner,author,settings,state,created,paper_source,key_source) VALUES('exam','test','test','{}','published',1,'test','test')").execute(&pool).await?;
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES('sheet','exam','test','test',1,'queued',1,2)").execute(&pool).await?;
+    let agent = crate::agent::Run::isolated(&pool, "exam").await?;
+    let model = s.vault.analysis(&s.db).await?;
+    let input = crate::ai::AnalysisInput {
+        paper: &paper,
+        key: &key,
+        scoring: "第 1 题 2 分，第 2 题 5 分",
+        note: "第 1 题的两个选项都是图片，按从左到右保留两张图。第 2 题表格只抄录为 Markdown 表格。保留原英文。",
+        system: crate::prompts::DEFAULT,
+        layout: &layout,
+    };
+    let mut q = agent.process(model.as_ref(), input).await?;
+    if let Some(planner) = model.planner() {
+        agent
+            .align(
+                crate::placement::Task {
+                    model: planner,
+                    pages: &paper,
+                    layout: &layout,
+                    note: input.note,
+                    force: true,
+                },
+                &mut q,
+            )
+            .await?;
+    }
     crate::layout::reconcile(&mut q, &layout, paper.len())?;
     let assets = crate::figures::materialize(&paper, &mut q)?;
     validate_questions(&q)?;
@@ -128,29 +152,25 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         q[0].options.len() == 2
             && q[0].options.iter().all(|s| s.contains("[[图"))
             && q[0].figures.len() >= 2
-            && q[1].text.contains('|')
-            && !q[1].figures.is_empty(),
+            && q[1].text.contains('|'),
         "图表未完整提取",
     )?;
     println!(
         "Analysis, option images and table OK ({} crops)",
         assets.len()
     );
-    let ans = s.vault.recognition(&s.db).await?.read(&q, &sheet).await?;
-    check(objective(&q, &ans)? == 200, "识别未通过")?;
+    crate::figures::replace_assets(&mut *pool.acquire().await?, "exam", &assets).await?;
+    let run = crate::grading::Run::start(&pool, "exam", "sheet", 1, &q, &sheet).await?;
+    let reader = s.vault.recognition(&s.db).await?;
+    let scan = run.scan(reader.as_ref(), &q, &sheet).await?;
+    let ans = scan.answers;
+    check(
+        scan.warning.is_none() && objective(&q, &ans)? == 200,
+        "识别未通过",
+    )?;
     println!("Recognition OK");
-    let mut labels = vec![];
-    let mut pixels = vec![];
-    for (idx, f) in q[1].figures.iter().enumerate() {
-        labels.push(format!("第 2 题 [[图{}]]", idx + 1));
-        pixels.push(assets.iter().find(|(v, _)| v.id == f.id).unwrap().1.clone());
-    }
-    let marks = s
-        .vault
-        .grading(&s.db)
-        .await?
-        .grade(&q, &sheet, (&labels, &pixels))
-        .await?;
+    let grader = s.vault.grading(&s.db).await?;
+    let marks = run.written(grader.as_ref(), &q, &sheet).await?.marks;
     check(subjective(&q, &marks)? == 500, "评分未通过")?;
     println!("Grading OK");
     let settings=serde_json::from_value::<Settings>(serde_json::json!({

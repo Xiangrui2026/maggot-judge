@@ -12,6 +12,18 @@
     </div>
     <span class="digits">原始分 {{ points }} / {{ total(v.questions) }}</span>
   </div>
+  @if (v.gradingWarning && v.state !== 'graded') {
+    <nz-alert
+      class="pre"
+      nzType="warning"
+      nzShowIcon
+      nzMessage="请核对主观题作答"
+      [nzDescription]="v.gradingWarning"
+    />
+  }
+  @if (v.scanWarning && v.state !== 'graded') {
+    <nz-alert nzType="warning" nzShowIcon [nzMessage]="v.scanWarning" />
+  }
   @if (v.error) {
     <nz-alert nzType="warning" nzShowIcon [nzMessage]="v.error + '，请对照原卷手工评分。'" />
   }
@@ -137,13 +149,12 @@
           @if (calc; as c) {
             @for (p of c.parts; track $index) {
               <div class="row between">
-                <span>{{ p.label }}</span
-                ><b>{{ p.points }} 分</b>
+                <span>{{ p.label }}</span><b>{{ p.points }} 分</b>
               </div>
             }
             <p class="pre">{{ c.explanation }}</p>
           } @else {
-            <span>{{ busy ? '正在核算…' : '待重新核算' }}</span>
+            <span aria-live="polite">{{ calculating || '待重新核算' }}</span>
           }
         </section>
       }
@@ -156,7 +167,7 @@
     <b
       >原始分 {{ points }}
       @if (v.rules) {
-        · 折算分 {{ calc?.score ?? '待核算' }}
+        · 折算分 {{ calc?.score ?? (calculating || '待核算') }}
       }</b
     ><button
       nz-button
