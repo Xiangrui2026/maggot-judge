@@ -120,11 +120,57 @@
     </div>
   </div>
   @if (e.state === 'analyzing') {
-    <section class="panel empty">
-      <nz-spin nzSimple nzSize="large" class="spinner" />
-      <h2>待处理 · 正在分析试卷和参考答案</h2>
-      <p>系统会提取题目、生成答题卡和评分规则。可先离开，稍后从考试管理查看。</p>
-      <a routerLink="/manage">返回考试管理</a>
+    <section class="panel processing" aria-live="polite">
+      @if (e.analysis; as a) {
+        <div class="row wrap between">
+          <div class="row">
+            <nz-spin nzSimple />
+            <h2>{{ phases[a.stage] || '正在准备解析' }}</h2>
+          </div>
+          @if (a.updated) {
+            <span class="muted small">更新于 {{ stamp(a.updated) }}</span>
+          }
+        </div>
+        @if (a.stage === 'queued') {
+          <p>
+            {{
+              a.ahead
+                ? '前面还有 ' + a.ahead + ' 个任务，轮到本卷时自动开始。'
+                : '试卷和参考答案已收到，正在等待处理。'
+            }}
+          </p>
+        } @else {
+          <p>{{ a.detail }}</p>
+        }
+        @if (a.total > 1) {
+          <div class="row processing-meter">
+            <progress [attr.aria-label]="phases[a.stage]" [value]="a.done" [max]="a.total"></progress>
+            <b>{{ a.done }} / {{ a.total }} {{ a.stage === 'extract' ? '题' : '页' }}</b>
+          </div>
+        }
+        @if (a.error || a.due > api.now()) {
+          <nz-alert
+            nzType="warning"
+            nzShowIcon
+            [nzMessage]="a.error || '当前任务等待重试'"
+            [nzDescription]="
+              a.due > api.now() ? '预计 ' + stamp(a.due) + ' 自动重试，无需重新上传。' : '正在重试当前步骤。'
+            "
+          />
+        }
+        @if (a.saved) {
+          <p class="small muted">已保存 {{ a.saved }} 个处理结果，包括完成的页面索引、题号匹配或题目片段。</p>
+        }
+      } @else {
+        <div class="row">
+          <nz-spin nzSimple />
+          <h2>正在准备解析</h2>
+        </div>
+      }
+      <div class="row between wrap processing-foot">
+        <span class="muted">可放心离开，后台会继续解析。此页自动更新。</span>
+        <a routerLink="/manage">返回考试管理</a>
+      </div>
     </section>
   } @else {
     @if (e.error) {
@@ -144,6 +190,12 @@
         />
       }
       <div class="row wrap hint">
+        @if (e.state === 'failed' && e.analysis?.saved && !e.questions.length && !needsAnalysis) {
+          <button nz-button nzType="primary" [nzLoading]="busy" (click)="retry()">继续解析</button>
+          <span
+            >已保存 {{ e.analysis?.saved }} 个处理结果。材料、评分说明、提示和模型未变时将从断点继续。</span
+          >
+        }
         <button nz-button (click)="tab = 1; fix = true"><mj-i n="refresh" />修改材料并重新解析</button
         ><span>可补充本卷提示、修改评分说明或替换 PDF。</span>
       </div>

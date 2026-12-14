@@ -225,9 +225,9 @@ impl Vision {
                 400 | 422 => Error::bad("模型拒绝输入，请核对模型名称、图片支持和上下文长度"),
                 413 => Error::bad("模型请求过大，请减少页数或压缩 PDF"),
                 402 => Error::bad("模型账户余额不足"),
-                408 | 504 => {
-                    Error::unavailable("上游模型网关超时（HTTP 504/408），请稍后重试或切换模型")
-                }
+                code @ (408 | 504) => Error::unavailable(&format!(
+                    "上游模型网关超时（HTTP {code}），请稍后重试或切换模型"
+                )),
                 429 => Error::unavailable("模型服务限流（HTTP 429），稍后重试"),
                 500..=599 => Error::unavailable("模型服务暂时不可用（HTTP 5xx）"),
                 _ => Error::bad("模型拒绝请求，请检查文件和模型配置"),

@@ -62,6 +62,13 @@ fn page_range(pages: &[usize]) -> String {
         .collect::<Vec<_>>()
         .join("、")
 }
+fn interval(first: usize, last: usize) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}–{last}")
+    }
+}
 fn chunks_allowed(e: &Error) -> bool {
     ![
         "认证",
@@ -326,7 +333,10 @@ impl<'a> Run<'a> {
                 out.extend(old);
                 continue;
             }
-            let detail = format!("定位{kind}第 {first}–{last} 页的题号、跨页内容、插图和公式");
+            let detail = format!(
+                "定位{kind}第 {} 页的题号、跨页内容、插图和公式",
+                interval(first, last)
+            );
             let mut divide = self.load::<bool>(&split).await?.unwrap_or_default();
             if !divide {
                 self.progress(stage, &detail, out.len(), pages.len())
@@ -583,9 +593,8 @@ impl Run<'_> {
             let reduced = self.load::<bool>(&split).await?.unwrap_or(false);
             let group = &topics[start..end];
             let detail = format!(
-                "提取第 {}–{} 题的图文与评分标准（{}）",
-                start + 1,
-                end,
+                "提取第 {} 题的图文与评分标准（{}）",
+                interval(start + 1, end),
                 label_pages(group)
             );
             if !reduced || group.len() == 1 {

@@ -524,3 +524,66 @@ test('long report retains each table row and the final feedback exactly once', a
     expect(text.split(phrase).length, phrase).toBe(2);
   expect(text).toContain('第1题·续');
 });
+test('teacher watches parsing progress, sees retry time and resumes a failed step', async ({ page }) => {
+  await login(page, 'teacher');
+  const now = Math.floor(Date.now() / 1000);
+  let state = 'analyzing';
+  let resumed = 0;
+  const exam = {
+    id: 'inprogress',
+    created: now - 360,
+    author: 'teacher',
+    version: 3,
+    questions: [],
+    attempts: [],
+    pageCount: 0,
+    settings: {
+      title: '化学竞赛模拟试卷',
+      description: '',
+      invites: [],
+      opens: now - 600,
+      closes: now + 3600,
+      minutes: 60,
+      scoring: '每题十分',
+      parse_note: '',
+      rules: '',
+      private: false,
+    },
+    analysis: {
+      stage: 'extract',
+      done: 3,
+      total: 9,
+      detail: '提取第 4 题的图文与评分标准（试卷第 4 页，答案第 7、8 页）',
+      error: '上游模型网关超时（HTTP 504），请稍后重试或切换模型',
+      tries: 1,
+      due: now + 90,
+      started: now - 360,
+      updated: now,
+      saved: 9,
+    },
+  };
+  await page.route('**/api/exams/inprogress/manage', (r) =>
+    r.fulfill({ json: { ...exam, state, error: state === 'failed' ? '试卷解析遇到限流' : '', now } })
+  );
+  await page.route('**/api/exams/inprogress/retry', (r) => {
+    resumed++;
+    state = 'analyzing';
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/manage/inprogress');
+  const panel = page.locator('.processing');
+  await expect(panel.getByRole('progressbar')).toHaveAttribute('value', '3');
+  await expect(panel.getByRole('progressbar')).toHaveAttribute('max', '9');
+  await expect(panel).toContainText('已保存 9 个处理结果');
+  await expect(panel).toContainText('自动重试');
+  await expect(panel).toContainText('HTTP 504');
+  await shot(page, 'processing');
+  await page.setViewportSize({ width: 320, height: 720 });
+  await width(page);
+  await shot(page, 'processing-phone');
+  state = 'failed';
+  await page.reload();
+  await page.getByRole('button', { name: '继续解析' }).click();
+  await expect(panel).toContainText('提取题目、图表与公式');
+  expect(resumed).toEqual(1);
+});
