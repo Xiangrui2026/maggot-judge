@@ -8,8 +8,10 @@ mod endpoints;
 mod exams;
 mod figures;
 mod fixture;
+mod graphics;
 mod layout;
 mod papers;
+mod placement;
 mod prompts;
 mod stream;
 mod vault;
@@ -185,6 +187,7 @@ fn router(s: App) -> Router {
         )
         .route("/api/exams/{id}/duplicate", post(exams::duplicate))
         .route("/api/exams/{id}/retry", upload(post(exams::retry)))
+        .route("/api/exams/{id}/realign", post(exams::realign))
         .route("/api/exams/{id}/manage", get(exams::manage))
         .route("/api/exams/{id}/start", post(attempts::start))
         .route("/api/exams/{id}/results", get(attempts::results))

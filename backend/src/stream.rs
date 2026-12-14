@@ -1,4 +1,4 @@
-//! Decode OpenAI-compatible SSE without storing or logging private reasoning,
+//! Decode OpenAI-compatible and Anthropic Messages SSE without storing or logging private reasoning,
 //! request bodies, upstream diagnostics or credentials. JSON-only gateways
 //! may ignore stream=true, so both encodings are accepted.
 use super::*;
@@ -43,6 +43,7 @@ fn extract(value: &Value, out: &mut String) {
 
 #[derive(Default)]
 struct Decoder {
+    anthropic: bool,
     wire: usize,
     buffer: Vec<u8>,
     event: Vec<u8>,
@@ -102,7 +103,7 @@ impl Decoder {
         }
         let input = std::mem::take(&mut self.event);
         let line = std::str::from_utf8(&input).map_err(|_| invalid())?.trim();
-        if line == "[DONE]" {
+        if !self.anthropic && line == "[DONE]" {
             self.done = true;
             return Ok(());
         }
@@ -114,6 +115,26 @@ impl Decoder {
             return Err(Error::unavailable(
                 "模型在生成期间返回错误，已保留已完成的部分",
             ));
+        }
+        if self.anthropic {
+            match value["type"].as_str().unwrap_or_default() {
+                "content_block_start" if value["content_block"]["type"] == "text" => {
+                    extract(&value["content_block"]["text"], &mut self.content)
+                }
+                "content_block_delta" if value["delta"]["type"] == "text_delta" => {
+                    extract(&value["delta"]["text"], &mut self.content)
+                }
+                "message_delta" => {
+                    if let Some(reason) = value["delta"]["stop_reason"].as_str() {
+                        complete(reason)?;
+                        self.stop = true
+                    }
+                }
+                "message_stop" => self.done = true,
+                "error" => return Err(Error::unavailable("模型流式响应中断，请重新处理当前步骤")),
+                _ => {}
+            }
+            return check(self.content.len() <= MAX_TEXT, "模型输出超过限制");
         }
         let Some(choice) = value["choices"].as_array().and_then(|c| c.first()) else {
             return Ok(());
@@ -132,12 +153,12 @@ impl Decoder {
         }
         Ok(())
     }
-    fn finish(mut self, anthropic: bool) -> Result<String> {
+    fn finish(mut self) -> Result<String> {
         if self.is_sse == Some(true) {
             if !self.done {
                 self.push(b"\n\n")?;
             }
-            if !self.stop && !self.done {
+            if (self.anthropic && !(self.stop && self.done)) || (!self.stop && !self.done) {
                 return Err(Error::unavailable("模型流式响应中断，未收到结束标记"));
             }
         } else {
@@ -147,7 +168,7 @@ impl Decoder {
                 .unwrap_or(&self.buffer);
             let value: Value = serde_json::from_slice(bytes)
                 .map_err(|_| Error::unavailable("模型未返回可用的 JSON 数据"))?;
-            if anthropic {
+            if self.anthropic {
                 complete(value["stop_reason"].as_str().unwrap_or_default())?;
                 extract(&value["content"], &mut self.content);
             } else {
@@ -165,14 +186,17 @@ impl Decoder {
     }
 }
 pub async fn receive(mut res: reqwest::Response, anthropic: bool) -> Result<String> {
-    let mut d = Decoder::default();
+    let mut d = Decoder {
+        anthropic,
+        ..Default::default()
+    };
     while let Some(chunk) = res.chunk().await.map_err(transport)? {
         d.push(&chunk)?;
-        if d.done || d.stop {
+        if d.done || (!d.anthropic && d.stop) {
             break;
         }
     }
-    d.finish(anthropic)
+    d.finish()
 }
 #[cfg(test)]
 mod tests {
@@ -191,8 +215,33 @@ mod tests {
             for chunk in input.as_bytes().chunks(n) {
                 d.push(chunk).unwrap();
             }
-            assert_eq!(d.finish(false).unwrap(), "{\"text\":\"化学\"}");
+            assert_eq!(d.finish().unwrap(), "{\"text\":\"化学\"}");
         }
+    }
+    #[test]
+    fn anthropic_text_blocks_require_valid_completion() {
+        let mut d = Decoder {
+            anthropic: true,
+            ..Default::default()
+        };
+        let stream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ignored\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"公式\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        for bytes in stream.as_bytes().chunks(2) {
+            d.push(bytes).unwrap()
+        }
+        assert_eq!(d.finish().unwrap(), "公式");
+        let mut d = Decoder {
+            anthropic: true,
+            ..Default::default()
+        };
+        d.push(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n").unwrap();
+        assert!(d.finish().is_err());
     }
     #[test]
     fn rejects_partial_and_accepts_json_fallback() {
@@ -200,13 +249,13 @@ mod tests {
         partial
             .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
             .unwrap();
-        assert!(partial.finish(false).is_err());
+        assert!(partial.finish().is_err());
         let mut done = Decoder::default();
         done.push(
             b"  {\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
         )
         .unwrap();
-        assert_eq!(done.finish(false).unwrap(), "ok");
+        assert_eq!(done.finish().unwrap(), "ok");
         let mut limit = Decoder::default();
         assert!(
             limit

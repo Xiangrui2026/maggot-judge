@@ -9,7 +9,7 @@ import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzInputNumberModule } from 'ng-zorro-antd/input-number';
 import { NzPopconfirmModule } from 'ng-zorro-antd/popconfirm';
 import { NzModalModule } from 'ng-zorro-antd/modal';
-import { Icon, Question, Kind, kinds, letter, Api, BankEntry } from './ui';
+import { Icon, Question, Kind, kinds, letter, Api, BankEntry, PdfViewer } from './ui';
 @Component({
   selector: 'mj-editor',
   imports: [
@@ -23,6 +23,7 @@ import { Icon, Question, Kind, kinds, letter, Api, BankEntry } from './ui';
     NzModalModule,
     RichView,
     RichEdit,
+    PdfViewer,
   ],
   templateUrl: './editor.html',
 })
@@ -39,6 +40,31 @@ export class Editor {
   items: BankEntry[] = [];
   api = inject(Api);
   term = '';
+  comparing?: Question;
+  source: 'paper' | 'key' = 'paper';
+  get pending() {
+    return this.questions.flatMap((q, i) => (q.uncertain ? [i] : []));
+  }
+  get imageCount() {
+    return this.questions.reduce((n, q) => n + (q.figures?.length || 0), 0);
+  }
+  jump(i: number) {
+    this.comparing = this.questions[i];
+    this.source = 'paper';
+    requestAnimationFrame(() => {
+      const card = document.getElementById('edit-q-' + (i + 1));
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'start' });
+    });
+  }
+  next(i: number) {
+    const targets = this.pending.filter((n) => n !== i);
+    if (targets.length) this.jump(targets.find((n) => n > i) ?? targets[0]);
+  }
+  compare(q: Question) {
+    this.comparing = this.comparing === q ? undefined : q;
+    this.source = 'paper';
+  }
   get filtered() {
     return this.items.filter((b) =>
       (b.title + b.question.text).toLowerCase().includes(this.term.toLowerCase())
@@ -56,6 +82,7 @@ export class Editor {
     if (item) {
       const copied = structuredClone(item);
       copied.page = undefined;
+      copied.key_pages = [];
       copied.figures?.forEach((f) => (f.origin = source));
       this.questions.push(copied);
     } else

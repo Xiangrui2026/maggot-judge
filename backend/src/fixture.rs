@@ -38,23 +38,54 @@ pub fn bitmap(scan: bool) -> Vec<u8> {
     ))
 }
 fn document(stream: &str) -> Vec<u8> {
-    let objects=[
-  "<< /Type /Catalog /Pages 2 0 R >>".into(),
-  "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
-  "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-  format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len())
- ];
+    repeated(stream, 1)
+}
+// Each page has its own object so the page tree and the physical page indices
+// are real, even when a test deliberately repeats the same diagram.
+fn repeated(stream: &str, pages: usize) -> Vec<u8> {
+    let kids = (0..pages)
+        .map(|i| format!("{} 0 R", i + 5))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+    ];
+    for _ in 0..pages {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>".into());
+    }
+    let size = objects.len() + 1;
     let mut data = String::from("%PDF-1.4\n");
-    let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
+    let mut xref = format!("xref\n0 {size}\n0000000000 65535 f \n");
     for (i, obj) in objects.iter().enumerate() {
         xref += &format!("{:010} 00000 n \n", data.len());
         data += &format!("{} 0 obj\n{obj}\nendobj\n", i + 1);
     }
     let start = data.len();
-    data += &format!("{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n");
+    data += &format!("{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n");
     data.into_bytes()
 }
+#[cfg(test)]
+pub fn dense(pages: usize) -> Vec<u8> {
+    let mut stream = String::from(
+        "BT /F1 15 Tf 35 752 Td (Kinetics. Read the plots.) Tj ET\n0.12 0.3 0.7 RG 2 w\n",
+    );
+    for line in 0..4 {
+        for col in 0..4 {
+            let (x, y) = (40 + col * 140, 65 + line * 172);
+            stream += &format!(
+                "q 1 0 0 1 {x} {y} cm 0 114 m 0 0 l 100 0 l S 4 100 m 25 42 56 15 95 10 c S Q\n"
+            );
+        }
+    }
+    repeated(&stream, pages)
+}
+
 pub async fn smoke(s: &crate::App) -> crate::Result<()> {
     use crate::{check, domain::*, papers::images};
     let (paper, words) = crate::papers::render(s, &illustrated(), true).await?;

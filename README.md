@@ -12,7 +12,7 @@ Maggot Judge 是一个 Rust 和 Angular 分离部署的开源考试系统。教�
 
 ## 本地运行
 
-需要 Rust 1.98、Node.js 24 和 Poppler。确认 `pdfinfo`、`pdftoppm` 与 `pdftotext` 都在 PATH 中。以下命令在仓库根目录的两个 PowerShell 窗口中分别执行。
+需要 Rust 1.98、Node.js 24 和 Poppler。确认 `pdfinfo`、`pdftoppm`、`pdftohtml` 与 `pdftotext` 都在 PATH 中。以下命令在仓库根目录的两个 PowerShell 窗口中分别执行。
 
 ```powershell
 Set-Location backend
@@ -33,7 +33,7 @@ npm.cmd start
 
 [模型接口](backend/src/ai.rs)分为 Analysis（试卷解析）、Recognition（扫描答题卡识别）、Grading（主观题评分）和 Calculator（Markdown 成绩折算）。客观题按题目规则在 Rust 中计分，分数以百分之一分为单位存储。主观题、扫描卷和自定义折算需要教师复核。成绩修改保留历史记录。
 
-长卷由[分批解析模块](backend/src/agent.rs)处理。模型只接收指定页面或目录，无权访问文件系统、数据库或任意工具。处理结果按输入指纹暂存，失败时可缩小批次继续。兼容服务支持[流式和普通 JSON 响应](backend/src/stream.rs)。
+长卷由[分批解析模块](backend/src/agent.rs)处理。模型只接收指定页面或目录，无权访问文件系统、数据库或任意工具。处理结果按输入指纹暂存，失败时可缩小批次继续。[统一服务商适配层](backend/src/ai/provider.rs)为所有任务开启流式请求，支持[OpenAI 与 Anthropic 的流式事件](backend/src/stream.rs)，可识别普通 JSON 回包。解析后逐页执行[图片定位与独立校对](backend/src/placement.rs)，裁框与原始像素处理见[图像模块](backend/src/graphics.rs)。
 
 通过 OIDC 授权码与 PKCE 登录。受保护的请求会校验 IAM 会话与当前角色。只有布尔属性 `iam-teacher` 为真的用户能创建考试。仅通过双因素验证的最高管理员可分配模型、更新 API Key 和编辑[解析系统提示词](backend/src/analysis-default.md)。支持内置服务和公网 HTTPS 的 OpenAI 兼容服务，详见[配置说明](docs/guide.md#自定义-openai-兼容服务)。
 

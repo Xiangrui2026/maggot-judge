@@ -140,6 +140,9 @@ pub struct Question {
     pub rubric: String,
     #[serde(default)]
     pub page: Option<u32>,
+    /// Teacher-only jump targets. Never part of public questions or student reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_pages: Vec<u32>,
     #[serde(default)]
     pub uncertain: bool,
     #[serde(default)]
@@ -183,6 +186,10 @@ impl Question {
     }
     pub fn validate(&self) -> Result<()> {
         check(self.notice.len() <= 3000, "题目核对说明过长")?;
+        check(
+            self.key_pages.len() <= 50 && self.key_pages.iter().all(|n| (1..=50).contains(n)),
+            "参考答案页码超出范围",
+        )?;
         crate::figures::validate(self)?;
         check(
             !self.text.trim().is_empty() && self.text.len() <= 30000 && self.rubric.len() <= 30000,

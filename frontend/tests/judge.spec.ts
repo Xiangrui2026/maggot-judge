@@ -587,3 +587,93 @@ test('teacher watches parsing progress, sees retry time and resumes a failed ste
   await expect(panel).toContainText('提取题目、图表与公式');
   expect(resumed).toEqual(1);
 });
+test('teacher compares flagged questions against source pages and saves reviewed state', async ({ page }) => {
+  await login(page, 'teacher');
+  const now = Math.floor(Date.now() / 1000);
+  const { PDFDocument } = await import('pdf-lib');
+  const ref = await PDFDocument.create();
+  ref.addPage().drawText('Reference, p.1', { x: 40, y: 650 });
+  ref.addPage().drawText('Q1, part 2. K = 0.125', { x: 40, y: 650 });
+  const answer = Buffer.from(await ref.save());
+  const exam = {
+    id: 'compare',
+    author: 'teacher',
+    created: now - 360,
+    version: 2,
+    state: 'draft',
+    pageCount: 1,
+    attempts: [],
+    paper: '竞赛原题',
+    key: '参考答案',
+    settings: {
+      title: '化学竞赛模拟试卷',
+      description: '',
+      invites: [],
+      opens: now - 600,
+      closes: now + 3600,
+      minutes: 60,
+      scoring: '每题十分',
+      parse_note: '',
+      rules: '',
+      private: false,
+    },
+    questions: [1, 2].map((n) => ({
+      kind: 'written',
+      page: 1,
+      key_pages: [2],
+      uncertain: true,
+      notice: '请对照原件，确认公式与图示。',
+      text: n + '. 阅读下图，计算平衡常数 $K$。',
+      rubric: '由平衡浓度计算 $K = 0.125$，写出推导过程。',
+      options: [],
+      correct: [],
+      points: 10,
+      figures: [],
+    })),
+    now,
+  };
+  await page.route('**/api/exams/compare/manage', (r) => r.fulfill({ json: exam }));
+  await page.route('**/api/exams/compare', (r) => {
+    const body = r.request().postDataJSON();
+    expect(body.publish).toBe(false);
+    exam.questions = body.questions;
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/api/exams/compare/files/*', (r) =>
+    r.fulfill({
+      contentType: 'application/pdf',
+      body: r.request().url().endsWith('/key') ? answer : pdf('demo.pdf', true).buffer,
+    })
+  );
+  await page.goto('/manage/compare');
+  const nav = page.getByRole('navigation', { name: '待核对的试题' });
+  await nav.getByRole('button', { name: '核对第 1 题' }).click();
+  const left = page.locator('.proof-original');
+  await expect(left.locator('canvas')).toBeVisible();
+  await expect(left).toContainText('1 / 1');
+  await left.getByRole('button', { name: '参考答案' }).click();
+  const pageNumber = left.getByRole('textbox', { name: '跳转页码' });
+  await expect(pageNumber).toHaveValue('2');
+  await pageNumber.fill('1');
+  await pageNumber.press('Enter');
+  await expect(pageNumber).toHaveValue('1');
+  await left.getByRole('button', { name: '下一页' }).click();
+  await expect(pageNumber).toHaveValue('2');
+  await expect(left.locator('canvas')).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('compare.png'), animations: 'disabled' });
+  await page.locator('#edit-q-1').getByRole('button', { name: '标为已核对' }).click();
+  await expect(nav).toContainText('待核对 1 题');
+  await page.getByRole('button', { name: '下一处' }).click();
+  await expect(page.locator('#edit-q-2 canvas')).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await width(page);
+  await nav.scrollIntoViewIfNeeded();
+  await expect(nav.getByRole('button', { name: '核对第 2 题' })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('proof-nav.png'), animations: 'disabled' });
+  await page.getByRole('button', { name: '保存草稿' }).click();
+  await expect(page.getByText('草稿已保存')).toBeVisible();
+  await page.reload();
+  await expect(nav).toContainText('待核对 1 题');
+  await page.getByRole('button', { name: '恢复待核对' }).click();
+  await expect(nav).toContainText('待核对 2 题');
+});

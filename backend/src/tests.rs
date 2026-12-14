@@ -596,8 +596,13 @@ async fn vector_art_table_and_missing_figure_recovery() {
     assert!(layout.scans.is_empty());
     let mut qs:Questions=serde_json::from_value(json!([{"kind":"single","text":"1. Which?","options":["[[图1]]","[[图2]]"],"correct":["B"],"points":2,"page":1,"figures":[layout.regions[0],layout.regions[1]]},{"kind":"written","text":"2. Calculate","rubric":"x=3","points":5,"page":1}])).unwrap();
     layout::reconcile(&mut qs, &layout, 1).unwrap();
-    assert!(qs[0].uncertain && qs[0].text.contains("[[图3]]"));
-    assert_eq!(qs[0].figures.len(), 3);
+    // An unrelated table on the same page must not be appended to the first question.
+    assert!(!qs[0].text.contains("[[图3]]"));
+    assert_eq!(qs[0].figures.len(), 2);
+    assert!(qs[1].figures.is_empty());
+    qs[1].text = "2. Use the table\n[[图1]]\nCalculate".into();
+    qs[1].figures = serde_json::from_value(json!([layout.regions[2]])).unwrap();
+    layout::reconcile(&mut qs, &layout, 1).unwrap();
     let assets = figures::materialize(&images, &mut qs).unwrap();
     validate_questions(&qs).unwrap();
     assert_eq!(assets.len(), 3);
@@ -610,10 +615,11 @@ async fn vector_art_table_and_missing_figure_recovery() {
     }
     let scans = layout::detect(&images, "").unwrap();
     assert_eq!(scans.scans, vec![1]);
-    qs[1].text = "看图".into();
+    qs[1].figures.clear();
+    qs[1].text = "如图所示".into();
     layout::reconcile(&mut qs[1..], &scans, 1).unwrap();
     assert!(qs[1].uncertain);
-    assert_eq!(qs[1].figures[0].rect, figures::WHOLE);
+    assert!(qs[1].figures.is_empty());
 }
 
 #[tokio::test]
@@ -816,11 +822,15 @@ async fn embedded_color_picture_and_image_only_scan_are_preserved() {
         let layout = layout::detect(&pages, &words).unwrap();
         let mut qs:Questions=serde_json::from_value(json!([{"text":"1. Colors","kind":"written","page":1,"points":3,"rubric":"blue and orange"}])).unwrap();
         layout::reconcile(&mut qs, &layout, 1).unwrap();
-        assert!(qs[0].uncertain && qs[0].text.contains("[[图1]]"));
+        assert!(qs[0].figures.is_empty());
+        let sheet = graphics::Sheet::new(&pages[0]).unwrap();
+        let rect = sheet.refine([180, 241, 580, 396], &[]).unwrap();
+        qs[0].text = "1. [[图1]] Colors".into();
+        qs[0].figures = serde_json::from_value(json!([{"page":1,"rect":rect}])).unwrap();
         let crops = figures::materialize(&pages, &mut qs).unwrap();
         validate_questions(&qs).unwrap();
         assert_eq!(crops.len(), 1);
-        assert_eq!(crops[0].0.rect == figures::WHOLE, scan);
+        assert_ne!(crops[0].0.rect, figures::WHOLE);
         let rgb = image::load_from_memory(&crops[0].1).unwrap().to_rgb8();
         let count = |blue: bool| {
             rgb.pixels()
@@ -932,11 +942,26 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         calls: Default::default(),
         fragments: AtomicUsize::new(0),
     };
+    let queue_exam = t.published(false, true).await;
+    let batch = t
+        .post(
+            "teacher",
+            &format!("{queue_exam}/import"),
+            json!({"meta":{"handle":"other@example.org"},"_files":["sheet"]}),
+        )
+        .await;
     let run = agent::Run::start(&t.s, &exam, 110, b"Q", b"A", input.system)
         .await
         .unwrap();
     let e = run.process(&model, input).await.unwrap_err();
     assert!(e.1.contains("限流") && e.1.contains("第 4"));
+    let review = t
+        .get(
+            "teacher",
+            &format!("attempts/{}/review", batch["id"].as_str().unwrap()),
+        )
+        .await;
+    assert_eq!(review["state"], "review");
     let status = agent::status(&mut t.s.db.acquire().await.unwrap(), eid)
         .await
         .unwrap();
@@ -950,7 +975,9 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         .unwrap();
     let qs = resumed.process(&model, input).await.unwrap();
     assert_eq!(qs.len(), 9);
-    assert!(qs[8].uncertain && qs[8].text.contains("[[图1]]"));
+    assert_eq!(qs[2].key_pages, vec![5, 6]);
+    assert!(qs.iter().all(|q| q.public().get("key_pages").is_none()));
+    assert!(qs[8].uncertain && !qs[8].text.contains("[[图1]]"));
     assert_eq!(model.indexes.load(SeqCst), 11);
     assert_eq!(model.plans.load(SeqCst), 2);
     assert_eq!(model.fragments.load(SeqCst), 2);
@@ -967,4 +994,189 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+#[tokio::test]
+async fn dense_paper_preserves_144_distinct_graphs_on_their_physical_pages() {
+    let t = Suite::new().await;
+    let (pages, words) = papers::render(&t.s, &fixture::dense(9), true)
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 9);
+    let layout = layout::detect(&pages, &words).unwrap();
+    assert!(layout.scans.is_empty());
+    assert_eq!(layout.regions.len(), 9 * 16);
+    let mut qs:Questions = (1..=9).map(|page|{
+        let art=layout.regions.iter().filter(|r|r.page==page).collect::<Vec<_>>();
+        let body=(1..=16).map(|n|format!("{} $k_{{{n}}} = \\frac{{\\ln 2}}{{t_{{1/2}}}}$",figures::marker(n))).collect::<Vec<_>>().join("\n");
+        serde_json::from_value(json!({"kind":"written","text":body,"points":16,"rubric":"One point per plot","page":page,"figures":art})).unwrap()
+    }).collect();
+    layout::reconcile(&mut qs, &layout, 9).unwrap();
+    let crops = figures::materialize(&pages, &mut qs).unwrap();
+    validate_questions(&qs).unwrap();
+    assert_eq!(crops.len(), 144);
+    assert_eq!(
+        crops
+            .iter()
+            .map(|a| &a.0.id)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        144
+    );
+    for (i, q) in qs.iter().enumerate() {
+        assert_eq!(q.text.matches("\\frac").count(), 16);
+        assert_eq!(q.figures.len(), 16);
+        assert!(
+            q.figures
+                .iter()
+                .all(|f| f.page as usize == i + 1 && f.rect != figures::WHOLE)
+        );
+    }
+}
+#[tokio::test]
+async fn verified_placements_are_in_context_and_do_not_leak_keys() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct LayoutJudge(AtomicUsize);
+    #[async_trait::async_trait]
+    impl ai::DocumentModel for LayoutJudge {
+        async fn step(
+            &self,
+            _: &str,
+            brief: &str,
+            groups: &[(&str, &ai::Pages)],
+            field: &str,
+        ) -> Result<Value> {
+            self.0.fetch_add(1, SeqCst);
+            let args: Value = serde_json::from_str(brief).unwrap();
+            assert!(!brief.contains("never-send-the-key"));
+            assert!(!brief.contains("原卷第 1 页插图"));
+            assert!(!brief.contains("do-not-send-asset-id"));
+            let idx = |n, field: &str, find: &str| {
+                args["slots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| {
+                        s["question"] == n
+                            && s["field"] == field
+                            && s["content"].as_str().unwrap().contains(find)
+                    })
+                    .unwrap()["id"]
+                    .as_u64()
+                    .unwrap()
+            };
+            let a = idx(1, "A", "triangle");
+            let b = idx(1, "B", "square");
+            let table = idx(2, "text", "Input");
+            if field == "layout" {
+                assert_eq!(groups.len(), 1);
+                return Ok(json!({"regions":[
+                 {"slot":a,"side":"after","kind":"option","rect":[125,92,330,248],"alt":"triangle"},
+                 {"slot":a,"side":"after","kind":"option","rect":[616,102,799,245],"alt":"square"},
+                 {"slot":table,"side":"after","kind":"table","rect":[123,457,685,562],"alt":"数据表"},
+                 {"slot":table,"side":"before","kind":"chart","rect":[123,457,685,562],"alt":"duplicate"},
+                 {"slot":table,"side":"after","kind":"paragraph","rect":[320,2,880,45],"alt":"junk"},
+                 {"slot":a,"side":"after","kind":"option","rect":[0,0,1000,1000],"alt":"whole"}
+                ]}));
+            }
+            assert_eq!(field, "verdicts");
+            assert_eq!(groups[1].1.len(), 4);
+            Ok(
+                json!([{"id":1,"action":"keep"},{"id":2,"action":"adjust","slot":b,"side":"after","rect":[615,99,795,240]},{"id":3,"action":"keep"},{"id":4,"action":"drop"}]),
+            )
+        }
+    }
+    let t = Suite::new().await;
+    let path = t.published(false, false).await;
+    let eid = path.strip_prefix("exams/").unwrap();
+    let exam = db::exam(&mut t.s.db.acquire().await.unwrap(), eid)
+        .await
+        .unwrap();
+    let raw = fixture::illustrated();
+    let (pages, words) = papers::render(&t.s, &raw, true).await.unwrap();
+    let layout = layout::detect(&pages, &words).unwrap();
+    let model = LayoutJudge(AtomicUsize::new(0));
+    let run = agent::Run::start(&t.s, &exam, 108, &raw, b"key", "visual")
+        .await
+        .unwrap();
+    let original:Questions=serde_json::from_value(json!([
+   {"kind":"single","page":1,"text":"Which shape?\n[[图1]]","figures":[{"id":"do-not-send-asset-id","page":1,"rect":[55,120,530,620],"alt":"原卷第 1 页插图"}],"options":["triangle","square"],"points":3,"correct":["B"],"rubric":"never-send-the-key"},
+   {"kind":"written","page":1,"text":"Input and output:\nUse these values.","points":4,"rubric":"never-send-the-key"}
+ ])).unwrap();
+    for _ in 0..2 {
+        let mut qs = original.clone();
+        run.align(
+            placement::Task {
+                model: &model,
+                pages: &pages,
+                layout: &layout,
+                note: "",
+                force: true,
+            },
+            &mut qs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(qs[0].text, "Which shape?");
+        assert_eq!(qs[0].options, ["triangle[[图1]]", "square[[图2]]"]);
+        assert!(qs[1].text.contains("Input and output:\n\n[[图1]]"));
+        assert_eq!(qs[1].figures.len(), 1);
+        assert_eq!(qs[0].rubric, original[0].rubric);
+        if model.0.load(SeqCst) != 2 {
+            panic!("verified pages must be resumed from cache")
+        }
+        layout::reconcile(&mut qs, &layout, 1).unwrap();
+        let (qs, assets) = papers::crop_assets(&t.s, &raw, &pages, qs).await.unwrap();
+        assert_eq!(assets.len(), 3);
+        assert!(image::load_from_memory(&assets[0].1).unwrap().height() > 300);
+        validate_questions(&qs).unwrap();
+    }
+}
+#[test]
+fn embedded_glyphs_and_backgrounds_are_not_illustrations() {
+    let r = graphics::rectangles(
+        r#"<page number="2" width="1000" height="1000">
+ <image top="0" left="0" width="1000" height="1000"/>
+ <image top="30" left="42" width="680" height="21"/>
+ <image top="330" left="80" width="9" height="16"/>
+ <image top="400" left="150" width="260" height="240"/>"#,
+    );
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].page, 2);
+    assert_eq!(r[0].rect, [150, 400, 410, 640]);
+}
+#[tokio::test]
+async fn realign_only_on_own_unpublished_copy_preserves_other_material() {
+    let t = Suite::new().await;
+    let source = t.published(false, false).await;
+    let exam = t.get("teacher", &format!("{source}/manage")).await;
+    t.call(
+        "teacher",
+        "POST",
+        &format!("{source}/realign"),
+        json!({"version":exam["version"]}),
+        422,
+    )
+    .await;
+    let copy = t
+        .post("teacher", &format!("{source}/duplicate"), json!({}))
+        .await;
+    let id = copy["id"].as_str().unwrap();
+    let path = format!("exams/{id}");
+    let admin = format!("{path}/manage");
+    let retry = format!("{path}/realign");
+    let before = t.get("teacher", &admin).await;
+    let input = json!({"version":before["version"]});
+    t.call("teacher2", "POST", &retry, input.clone(), 404).await;
+    t.post("teacher", &retry, input.clone()).await;
+    t.call("teacher", "POST", &retry, input, 409).await;
+    worker::tick(&t.s).await.unwrap();
+    let after = t.get("teacher", &admin).await;
+    assert_eq!(after["state"], "draft");
+    for k in ["questions", "settings", "promptRevision"] {
+        assert_eq!(before[k], after[k]);
+    }
+    assert_eq!(
+        t.get("teacher", &format!("{source}/manage")).await["version"],
+        exam["version"]
+    );
 }

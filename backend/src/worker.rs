@@ -33,6 +33,7 @@ struct Job {
     tries: i64,
     analysis_system: Option<String>,
     previous_draft: Option<Data<Value>>,
+    figures_only: bool,
 }
 pub async fn tick(s: &App) -> Result<bool> {
     let Some(j) = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE due<=? ORDER BY seq LIMIT 1")
@@ -47,6 +48,36 @@ pub async fn tick(s: &App) -> Result<bool> {
     } else {
         grade(s, &j).await
     };
+    settle(s, &j, result).await?;
+    Ok(true)
+}
+
+// Keep model requests serial while allowing queued student work to advance
+// between two committed checkpoints of a long paper. Never recurse into another
+// analysis. A sheet failure/retry belongs to that sheet alone.
+pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
+    let Some(job) = sqlx::query_as::<_, Job>(
+        "SELECT * FROM jobs WHERE due<=? AND exam<>target ORDER BY seq LIMIT 1",
+    )
+    .bind(now())
+    .fetch_optional(&s.db)
+    .await?
+    else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE analysis_runs SET progress=json_set(progress,'$.detail',?),updated=? WHERE job=?",
+    )
+    .bind("本批结果已保存。队列正在处理一份答卷，随后继续解析本卷。")
+    .bind(now())
+    .bind(analysis)
+    .execute(&s.db)
+    .await?;
+    let result = grade(s, &job).await;
+    settle(s, &job, result).await
+}
+
+async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
     if let Err(err) = result {
         let mut tx = write(s).await?;
         let tries = sqlx::query_scalar::<_, i64>("SELECT tries FROM jobs WHERE seq=?")
@@ -65,12 +96,16 @@ pub async fn tick(s: &App) -> Result<bool> {
                 .execute(&mut *tx)
                 .await?;
         } else {
-            let query = if j.exam == j.target {
+            let query = if j.figures_only {
+                "UPDATE exams SET state='draft',error=?,version=version+1 WHERE id=? AND state='analyzing'"
+            } else if j.exam == j.target {
                 "UPDATE exams SET state='failed',error=?,version=version+1 WHERE id=? AND state='analyzing'"
             } else {
                 "UPDATE attempts SET state='failed',error=?,version=version+1 WHERE id=? AND state='queued'"
             };
-            let message = if let Some(previous) = j.previous_draft.as_ref() {
+            let message = if j.figures_only {
+                format!("{}。原草稿和配图没有改动。", err.context("配图校对").1)
+            } else if let Some(previous) = j.previous_draft.as_ref() {
                 sqlx::query("UPDATE exams SET settings=?,paper_source=?,key_source=?,prompt_revision=? WHERE id=? AND state='analyzing'")
                     .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
                     .bind(previous["key"].as_str()).bind(previous["prompt"].as_i64())
@@ -99,7 +134,7 @@ pub async fn tick(s: &App) -> Result<bool> {
         }
         tx.commit().await?;
     }
-    Ok(true)
+    Ok(())
 }
 async fn done(c: &mut SqliteConnection, seq: i64) -> Result<()> {
     sqlx::query("DELETE FROM jobs WHERE seq=?")
@@ -125,7 +160,18 @@ async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
 }
 async fn analyze(s: &App, j: &Job) -> Result<()> {
     let raw = source(s, j, "paper").await?;
-    let key_raw = source(s, j, "key").await?;
+    let mut previous = if j.figures_only {
+        Some(questions(&mut *s.db.acquire().await?, &j.exam).await?)
+    } else {
+        None
+    };
+    let key_raw = if let Some(qs) = previous.as_ref() {
+        let mut data = b"saved-question-layout:".to_vec();
+        data.extend(serde_json::to_vec(qs).map_err(|_| Error::bad("不能读取草稿"))?);
+        data
+    } else {
+        source(s, j, "key").await?
+    };
     let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
     let system = j.analysis_system.as_deref().unwrap_or(prompts::DEFAULT);
     let run = agent::Run::start(s, &e, j.seq, &raw, &key_raw, system).await?;
@@ -134,36 +180,48 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     let (paper, tsv) = papers::render(s, &raw, true)
         .await
         .map_err(|e| e.context("试卷 PDF"))?;
-    drop(raw);
 
     let (paper, layout) = tokio::task::spawn_blocking(move || {
         layout::detect(&paper, &tsv).map(|layout| (paper, layout))
     })
     .await
     .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
-    let key = papers::images(s, &key_raw)
-        .await
-        .map_err(|e| e.context("答案 PDF"))?;
-    drop(key_raw);
     let model = s.vault.analysis(&s.db).await?;
-    let input = ai::AnalysisInput {
-        paper: &paper,
-        key: &key,
-        scoring: &e.settings.scoring,
-        note: &e.settings.parse_note,
-        system,
-        layout: &layout,
+    let mut qs = if let Some(saved) = previous.take() {
+        saved
+    } else {
+        let key = papers::images(s, &key_raw)
+            .await
+            .map_err(|e| e.context("答案 PDF"))?;
+        let input = ai::AnalysisInput {
+            paper: &paper,
+            key: &key,
+            scoring: &e.settings.scoring,
+            note: &e.settings.parse_note,
+            system,
+            layout: &layout,
+        };
+        run.process(model.as_ref(), input).await?
     };
-    let mut qs = run.process(model.as_ref(), input).await?;
-    drop(key);
+    drop(key_raw);
+    if let Some(m) = model.planner() {
+        run.align(
+            placement::Task {
+                model: m,
+                pages: &paper,
+                layout: &layout,
+                note: &e.settings.parse_note,
+                force: j.figures_only,
+            },
+            &mut qs,
+        )
+        .await?;
+    }
     run.progress("validate", "核对题号、公式、配图、选项和分值", 0, 1)
         .await?;
     layout::reconcile(&mut qs, &layout, paper.len())?;
-    let (qs, assets, paper) = tokio::task::spawn_blocking(move || {
-        figures::materialize(&paper, &mut qs).map(|assets| (qs, assets, paper))
-    })
-    .await
-    .map_err(|_| Error::unavailable("试卷配图处理时中断"))??;
+    let (qs, assets) = papers::crop_assets(s, &raw, &paper, qs).await?;
+    drop(raw);
     validate_questions(&qs)?;
     let uncertain = qs
         .iter()
@@ -176,7 +234,13 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
             }
         })
         .collect::<Vec<_>>();
-    let warning = if !uncertain.is_empty() {
+    let warning = if j.figures_only {
+        let count = qs.iter().map(|q| q.figures.len()).sum::<usize>();
+        Some(format!(
+            "已重新校对配图，确认 {} 处插图。请对照原件检查配图位置和待核对题目，确认后再发布。",
+            count
+        ))
+    } else if !uncertain.is_empty() {
         Some(format!(
             "第 {} 题的图表、分值或解析需要核对，请在「试题与评分」检查后发布。",
             uncertain.join("、")

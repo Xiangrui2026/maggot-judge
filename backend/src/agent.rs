@@ -194,7 +194,7 @@ impl<'a> Run<'a> {
                 .await?;
         let mut hash = Sha256::new();
         for part in [
-            b"agent-v1".as_slice(),
+            b"agent-v2-visual".as_slice(),
             raw,
             answers,
             system.as_bytes(),
@@ -239,7 +239,10 @@ impl<'a> Run<'a> {
             .await?;
         Ok(())
     }
-    async fn load<T: DeserializeOwned + Send + Unpin>(&self, id: &str) -> Result<Option<T>> {
+    pub(crate) async fn load<T: DeserializeOwned + Send + Unpin>(
+        &self,
+        id: &str,
+    ) -> Result<Option<T>> {
         let v: Option<Data<Value>> =
             sqlx::query_scalar("SELECT value FROM analysis_parts WHERE exam=? AND part=?")
                 .bind(self.exam)
@@ -248,7 +251,7 @@ impl<'a> Run<'a> {
                 .await?;
         Ok(v.and_then(|d| serde_json::from_value(d.0).ok()))
     }
-    async fn save(&self, id: &str, value: &impl Serialize) -> Result<()> {
+    pub(crate) async fn save(&self, id: &str, value: &impl Serialize) -> Result<()> {
         let mut tx = db::write(self.service).await?;
         sqlx::query("INSERT OR REPLACE INTO analysis_parts(exam,part,value) VALUES(?,?,?)")
             .bind(self.exam)
@@ -261,6 +264,10 @@ impl<'a> Run<'a> {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if !id.starts_with("split-") && worker::grade_waiting(self.service, self.job).await.is_err()
+        {
+            eprintln!("queued answer sheet will retry after checkpoint");
+        }
         Ok(())
     }
     pub async fn process(
@@ -283,6 +290,9 @@ impl<'a> Run<'a> {
         {
             return self.large(agent, &input).await;
         }
+        if let Some(qs) = self.load("single-question-set").await? {
+            return Ok(qs);
+        }
         self.progress(
             "extract",
             &format!(
@@ -296,7 +306,10 @@ impl<'a> Run<'a> {
         .await?;
         let direct = model.analyze(AnalysisInput { ..input }).await;
         match direct {
-            Ok(qs) => Ok(qs),
+            Ok(qs) => {
+                self.save("single-question-set", &qs).await?;
+                Ok(qs)
+            }
             Err(e)
                 if total >= 2
                     && chunks_allowed(&e)
@@ -500,8 +513,9 @@ impl Run<'_> {
         let hints = x
             .input
             .layout
-            .regions
+            .native
             .iter()
+            .chain(x.input.layout.regions.iter())
             .filter(|r| p.contains(&(r.page as usize)))
             .collect::<Vec<_>>();
         let data = json!({"targets":topics,"scoring_markdown":x.input.scoring,"teacher_note":x.input.note,"paper_pages":p,"answer_pages":k,
@@ -626,6 +640,9 @@ impl Run<'_> {
             parts.push_front((mid, end));
             parts.push_front((start, mid));
         }
+        for (q, t) in out.iter_mut().zip(&topics) {
+            q.key_pages = t.key.iter().map(|p| *p as u32).collect();
+        }
         audit(&mut out, &topics, &paper);
         Ok(out)
     }
@@ -633,7 +650,7 @@ impl Run<'_> {
 
 fn audit(qs: &mut [Question], topics: &[Topic], paper: &[Page]) {
     // Make a missed diagram or formula actionable without inventing content.
-    // Only the question document is eligible for a fallback illustration.
+    // The subsequent visual pass resolves these warnings using the original page.
     for p in paper
         .iter()
         .filter(|p| !p.blank && (p.figures > 0 || p.formulas > 0))
@@ -659,16 +676,6 @@ fn audit(qs: &mut [Question], topics: &[Topic], paper: &[Page]) {
             && ((p.figures > 0 && !art) || (p.formulas > 0 && !math && !art))
         {
             let q = &mut qs[i];
-            if q.figures.len() < figures::MAX_PER_QUESTION {
-                q.figures.push(figures::Figure {
-                    id: String::new(),
-                    page: p.page as u32,
-                    rect: figures::WHOLE,
-                    alt: format!("原页 {} · 图表与公式", p.page),
-                });
-                q.text
-                    .push_str(&format!("\n\n{}", figures::marker(q.figures.len())));
-            }
             mark(
                 q,
                 &format!("第 {} 页的图表或公式可能遗漏，请对照原卷核对。", p.page),

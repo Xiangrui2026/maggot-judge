@@ -114,8 +114,9 @@ export class Manage implements OnDestroy {
   sharing = false;
   fix = false;
   shareUrl = location.origin + '/exam/' + this.id;
-  action: '' | 'publish' | 'remove' | 'withdraw' | 'import' | 'duplicate' = '';
+  action: '' | 'publish' | 'remove' | 'withdraw' | 'import' | 'duplicate' | 'realign' = '';
   phases = {
+    figures: '逐页校对配图',
     queued: '等待解析',
     render: '读取原始材料',
     outline: '建立试卷索引',
@@ -329,6 +330,18 @@ export class Manage implements OnDestroy {
     const kind = this.action;
     this.action = '';
     if (kind === 'publish' || kind === 'withdraw') await this.save(kind === 'publish');
+    if (kind === 'realign' && this.exam) {
+      this.busy = true;
+      try {
+        await this.api.post(this.url + '/realign', { version: this.exam.version });
+        this.api.note('已加入配图校对队列');
+        await this.load(true);
+      } catch (e) {
+        this.api.fail(e);
+      } finally {
+        this.busy = false;
+      }
+    }
     if (kind === 'duplicate') {
       this.busy = true;
       try {

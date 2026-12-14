@@ -3,12 +3,13 @@
 //! hints catch vector drawings as well as photographs. Scans remain page images.
 use super::*;
 use domain::Question;
-use figures::{Figure, Rect, WHOLE, marker};
+use figures::{Rect, WHOLE, marker};
 use serde::Serialize;
 
 #[derive(Debug, Serialize, Default)]
 pub struct Layout {
     pub regions: Vec<Region>,
+    pub native: Vec<Region>,
     pub scans: Vec<u32>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -50,7 +51,10 @@ fn parse(tsv: &str, count: usize) -> Vec<Text> {
     pages
 }
 pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
-    let mut layout = Layout::default();
+    let mut layout = Layout {
+        native: graphics::rectangles(tsv),
+        ..Default::default()
+    };
     for (n, (bytes, text)) in pages.iter().zip(parse(tsv, pages.len())).enumerate() {
         let page = n as u32 + 1;
         let mut image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
@@ -81,7 +85,7 @@ pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
         let (cols, rows) = (w.div_ceil(step), h.div_ceil(step));
         let mut grid = vec![0u32; cols * rows];
         for (i, pixel) in pixels.iter().enumerate() {
-            if *pixel < 205 {
+            if *pixel < 165 {
                 grid[(i / w / step) * cols + i % w / step] += 1
             }
         }
@@ -143,30 +147,9 @@ fn warn(q: &mut Question, why: &str) {
         q.notice.push_str(why)
     }
 }
-fn coverage(a: Rect, b: Rect) -> f64 {
-    let width = a[2].min(b[2]).saturating_sub(a[0].max(b[0]));
-    let height = a[3].min(b[3]).saturating_sub(a[1].max(b[1]));
-    let area = f64::from(a[2] - a[0]) * f64::from(a[3] - a[1]);
-    f64::from(width) * f64::from(height) / area.max(1.)
-}
-fn page_figure(page: u32, rect: Rect) -> Figure {
-    Figure {
-        id: String::new(),
-        page,
-        rect,
-        alt: if rect == WHOLE {
-            format!("试题原卷第 {page} 页")
-        } else {
-            format!("原卷第 {page} 页插图")
-        },
-    }
-}
-fn attach(q: &mut Question, f: Figure) {
-    let n = q.figures.len() + 1;
-    q.text.push_str(&format!("\n{}", marker(n)));
-    q.figures.push(f);
-}
-pub fn reconcile(qs: &mut [Question], layout: &Layout, count: usize) -> Result<()> {
+// Only use explicit, located markers. A raw connected component is not a
+// question illustration. Unknown regions stay in the owner-only source viewer.
+pub fn reconcile(qs: &mut [Question], _layout: &Layout, count: usize) -> Result<()> {
     check(
         !qs.is_empty() && qs.len() <= 200,
         "试卷没有有效试题或超过 200 题，请检查原卷并补充解析提示",
@@ -175,132 +158,70 @@ pub fn reconcile(qs: &mut [Question], layout: &Layout, count: usize) -> Result<(
         if q.page.is_none() && count == 1 {
             q.page = Some(1)
         }
-        if q.page.is_none_or(|n| n == 0 || n as usize > count) {
+        if q.page.is_none_or(|p| p == 0 || p as usize > count) {
             q.page = None;
             warn(q, "未能确定题干页码，请核对原卷。");
         }
-        let page = q.page.unwrap_or(1);
-        let content = std::iter::once(q.text.as_str())
+        let raw = std::iter::once(q.text.as_str())
             .chain(q.options.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("\n");
-        let largest = content
+        let last = raw
             .split("[[图")
             .skip(1)
             .filter_map(|s| s.split_once("]]")?.0.parse::<usize>().ok())
             .max()
-            .unwrap_or_default();
+            .unwrap_or(0);
         check(
-            largest.max(q.figures.len()) <= figures::MAX_PER_QUESTION,
+            last.max(q.figures.len()) <= figures::MAX_PER_QUESTION,
             &format!("第 {} 题插图数量或编号超限，单题最多 24 张", i + 1),
         )?;
-        while q.figures.len() < largest {
-            q.figures.push(page_figure(page, WHOLE));
-            warn(q, "插图定位缺失，已保留整页，请重新框选。");
+        let figures = std::mem::take(&mut q.figures);
+        for n in 1..=last.max(figures.len()) {
+            let tag = marker(n);
+            let replacement = if let Some(f) = figures.get(n - 1)
+                && f.page > 0
+                && (f.page as usize) <= count
+                && graphics::useful(f.rect)
+                && f.rect != WHOLE
+                && raw.contains(&tag)
+            {
+                let mut f = f.clone();
+                f.id.clear();
+                f.alt = f.alt.trim().chars().take(120).collect();
+                if f.alt.is_empty() {
+                    f.alt = format!("插图 {}", q.figures.len() + 1)
+                }
+                q.figures.push(f);
+                marker(q.figures.len())
+            } else {
+                warn(
+                    q,
+                    "插图未能同时匹配原页、裁框和题内位置，请对照原件重新框选。",
+                );
+                String::new()
+            };
+            if replacement != tag {
+                for s in std::iter::once(&mut q.text).chain(q.options.iter_mut()) {
+                    if s.contains(&tag) {
+                        *s = s.replace(&tag, &replacement);
+                        if s.trim().is_empty() {
+                            *s = "请对照试题原卷核对此处图形".into()
+                        }
+                    }
+                }
+            }
         }
-        let mut missing = false;
-        for (k, f) in q.figures.iter_mut().enumerate() {
-            f.id.clear();
-            if f.page == 0 || f.page as usize > count || !figures::valid(f.rect) {
-                *f = page_figure(page, WHOLE);
-                missing = true;
-            }
-            if f.rect == WHOLE {
-                missing = true;
-            }
-            f.alt = f.alt.trim().chars().take(120).collect();
-            if f.alt.is_empty() {
-                f.alt = format!("插图 {}", k + 1)
-            }
-            if !content.contains(&marker(k + 1)) {
-                q.text.push_str(&format!("\n{}", marker(k + 1)));
-                missing = true;
-            }
-        }
-        if missing {
-            warn(q, "部分插图的位置不确定，请核对试题和选项。");
+        if q.figures.is_empty()
+            && ["如图", "下图", "见图", "图示", "上图", "装置图", "结构简图"]
+                .iter()
+                .any(|s| raw.contains(s))
+        {
+            warn(q, "题目提及图片，未能确认局部图，请对照原件核对。")
         }
         if !q.notice.trim().is_empty() {
             q.uncertain = true
         }
-        if q.figures.is_empty()
-            && [
-                "如图",
-                "下图",
-                "见图",
-                "图示",
-                "上图",
-                "如下表",
-                "下表",
-                "如表",
-                "见表",
-                "装置图",
-                "结构简图",
-            ]
-            .iter()
-            .any(|s| content.contains(s))
-            && !layout.regions.iter().any(|r| r.page == page)
-        {
-            attach(q, page_figure(page, WHOLE));
-            warn(q, "题目引用了图表，未找到局部图，已附原页，请核对。");
-        }
-    }
-    // Keep a source-page fallback for scans where no reliable text layer exists.
-    for &page in &layout.scans {
-        if !qs.iter().any(|q| q.figures.iter().any(|f| f.page == page)) {
-            let q = closest(qs, page);
-            if q.figures.len() < figures::MAX_PER_QUESTION {
-                attach(q, page_figure(page, WHOLE))
-            }
-            warn(
-                q,
-                "原页为扫描图或缺少文字层，已保存原页，请检查是否需要框选配图。",
-            );
-        }
-    }
-    for r in &layout.regions {
-        let mut covered = false;
-        for f in qs
-            .iter_mut()
-            .flat_map(|q| &mut q.figures)
-            .filter(|f| f.page == r.page)
-        {
-            let ratio = coverage(r.rect, f.rect);
-            let inverse = coverage(f.rect, r.rect);
-            if ratio > 0.88 {
-                covered = true;
-                continue;
-            }
-            // Extend an almost matching crop so graph axes and labels are retained.
-            if ratio > 0.55 && inverse > 0.55 {
-                f.rect = [
-                    f.rect[0].min(r.rect[0]),
-                    f.rect[1].min(r.rect[1]),
-                    f.rect[2].max(r.rect[2]),
-                    f.rect[3].max(r.rect[3]),
-                ];
-                covered = true;
-            }
-        }
-        if covered {
-            continue;
-        }
-        let q = closest(qs, r.page);
-        if q.figures.len() < figures::MAX_PER_QUESTION {
-            attach(q, page_figure(r.page, r.rect));
-        }
-        warn(
-            q,
-            "发现未匹配的图表区域，已保留原页，请核对归属或移除多余配图。",
-        );
     }
     Ok(())
-}
-fn closest(qs: &mut [Question], page: u32) -> &mut Question {
-    let index = qs
-        .iter()
-        .position(|q| q.page == Some(page))
-        .or_else(|| qs.iter().rposition(|q| q.page.is_some_and(|n| n < page)))
-        .unwrap_or(0);
-    &mut qs[index]
 }

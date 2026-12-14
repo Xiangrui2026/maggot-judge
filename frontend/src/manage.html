@@ -196,6 +196,11 @@
             >已保存 {{ e.analysis?.saved }} 个处理结果。材料、评分说明、提示和模型未变时将从断点继续。</span
           >
         }
+        @if (e.state === 'draft' && !locked && e.questions.length && e.pageCount && !needsAnalysis) {
+          <button nz-button [nzLoading]="busy" (click)="action = 'realign'">
+            <mj-i n="pdf" />重新校对配图
+          </button>
+        }
         <button nz-button (click)="tab = 1; fix = true"><mj-i n="refresh" />修改材料并重新解析</button
         ><span>可补充本卷提示、修改评分说明或替换 PDF。</span>
       </div>
@@ -672,15 +677,17 @@
 <nz-modal
   [nzVisible]="!!action"
   [nzTitle]="
-    action === 'duplicate'
-      ? '用原卷建立新草稿？'
-      : action === 'remove'
-        ? '删除草稿？'
-        : action === 'publish'
-          ? '确认发布考试？'
-          : action === 'withdraw'
-            ? '撤回发布？'
-            : '确认答卷归属？'
+    action === 'realign'
+      ? '重新校对已保存草稿中的插图？'
+      : action === 'duplicate'
+        ? '用原卷建立新草稿？'
+        : action === 'remove'
+          ? '删除草稿？'
+          : action === 'publish'
+            ? '确认发布考试？'
+            : action === 'withdraw'
+              ? '撤回发布？'
+              : '确认答卷归属？'
   "
   [nzOkDanger]="action === 'remove'"
   nzOkText="确认"
@@ -689,14 +696,16 @@
   (nzOnCancel)="action = ''"
 >
   <ng-container *nzModalContent>{{
-    action === 'duplicate'
-      ? '新草稿会复制试卷、答案和题目，不复制名单、答卷或成绩。可在考试设置中重新解析。请核对新考试时间和参加范围。'
-      : action === 'remove'
-        ? '试卷、答案和题目将一并删除，此操作无法撤销。'
-        : action === 'publish'
-          ? '请确认题目与评分规则正确。第一位考生参加后，试题、时间和计时规则将锁定。'
-          : action === 'withdraw'
-            ? '学生将暂时看不到该考试。'
-            : '即将登记 ' + ready + ' 份答卷并发送至 AI 服务识别，复核后才会出分。'
+    action === 'realign'
+      ? '系统将调用解析模型，按原卷重新裁切和插入图片，替换原配图与手动框选。题干文字、评分与参考答案保持不变。未保存的修改会丢失，请先保存草稿。处理后仅保存为草稿。'
+      : action === 'duplicate'
+        ? '新草稿会复制试卷、答案和题目，不复制名单、答卷或成绩。可在考试设置中重新解析。请核对新考试时间和参加范围。'
+        : action === 'remove'
+          ? '试卷、答案和题目将一并删除，此操作无法撤销。'
+          : action === 'publish'
+            ? '请确认题目与评分规则正确。第一位考生参加后，试题、时间和计时规则将锁定。'
+            : action === 'withdraw'
+              ? '学生将暂时看不到该考试。'
+              : '即将登记 ' + ready + ' 份答卷并发送至 AI 服务识别，复核后才会出分。'
   }}</ng-container></nz-modal
 >

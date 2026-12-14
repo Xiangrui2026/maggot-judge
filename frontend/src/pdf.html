@@ -2,9 +2,25 @@
   <strong>{{ title }}</strong>
   <div class="row gap4">
     <button class="icon" [disabled]="num <= 1" (click)="show(num - 1)" aria-label="上一页">
-      <mj-i n="back" /></button
-    ><span>{{ num }} / {{ pages || '—' }}</span
-    ><button class="icon" [disabled]="num >= pages" (click)="show(num + 1)" aria-label="下一页">
+      <mj-i n="back" />
+    </button>
+    @if (pages > 1) {
+      <input
+        #pageField
+        aria-label="跳转页码"
+        class="pdf-page-number"
+        inputmode="numeric"
+        [value]="num"
+        maxlength="3"
+        (focus)="pageField.select()"
+        (keydown.enter)="pageField.blur()"
+        (change)="jump(pageField)"
+      />
+      <span> / {{ pages }}</span>
+    } @else {
+      <span>{{ num }} / {{ pages || '—' }}</span>
+    }
+    <button class="icon" [disabled]="num >= pages" (click)="show(num + 1)" aria-label="下一页">
       <mj-i n="right" />
     </button>
   </div>

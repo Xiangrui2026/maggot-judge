@@ -178,7 +178,7 @@ pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>
     let _permit = s.rendering.acquire().await.unwrap();
     let (dir, n) = files(bytes).await?;
     let path = dir.path().join("words.tsv");
-    let words = if layout
+    let mut words = if layout
         && run(
             "pdftotext",
             &["-tsv", "-enc", "UTF-8", "doc.pdf", "words.tsv"],
@@ -195,6 +195,39 @@ pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>
     } else {
         String::new()
     };
+    // Embedded bitmaps are useful coordinate hints only. Read geometry, never
+    // act on external links or keep the XML/embedded image data.
+    if layout
+        && run(
+            "pdftohtml",
+            &[
+                "-xml",
+                "-hidden",
+                "-dataurls",
+                "-q",
+                "doc.pdf",
+                "geometry.xml",
+            ],
+            dir.path(),
+            30,
+        )
+        .await
+        .is_ok()
+        && tokio::fs::metadata(dir.path().join("geometry.xml"))
+            .await
+            .is_ok_and(|m| m.len() <= 16 * 1024 * 1024)
+        && let Ok(xml) = tokio::fs::read_to_string(dir.path().join("geometry.xml")).await
+    {
+        for line in xml
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("<page ") || l.starts_with("<image "))
+        {
+            words.push('\n');
+            words.push_str(line.split(" src=").next().unwrap_or_default());
+        }
+        let _ = tokio::fs::remove_file(dir.path().join("geometry.xml")).await;
+    }
     run(
         "pdftoppm",
         &[
@@ -234,4 +267,63 @@ pub async fn render(s: &App, bytes: &[u8], layout: bool) -> Result<(Vec<Vec<u8>>
         out.push(b)
     }
     Ok((out, words))
+}
+
+// Render at a higher resolution only for pages with approved figures. Process
+// one page at a time and use the ordinary original page if upsampling fails.
+pub async fn crop_assets(
+    s: &App,
+    paper: &[u8],
+    pages: &[Vec<u8>],
+    mut qs: domain::Questions,
+) -> Result<(domain::Questions, Vec<figures::Asset>)> {
+    let mut assets = Vec::new();
+    if qs.iter().all(|q| q.figures.is_empty()) {
+        return Ok((qs, assets));
+    }
+    let _permit = s.rendering.acquire().await.unwrap();
+    let (dir, _) = files(paper).await?;
+    for (i, source) in pages.iter().enumerate() {
+        if !qs
+            .iter()
+            .flat_map(|q| q.figures.iter())
+            .any(|f| f.page as usize == i + 1)
+        {
+            continue;
+        }
+        let page = (i + 1).to_string();
+        let mut raw = None;
+        if run(
+            "pdftoppm",
+            &[
+                "-f",
+                &page,
+                "-l",
+                &page,
+                "-scale-to",
+                "3000",
+                "-singlefile",
+                "-jpeg",
+                "-jpegopt",
+                "quality=95",
+                "doc.pdf",
+                "detail",
+            ],
+            dir.path(),
+            25,
+        )
+        .await
+        .is_ok()
+        {
+            raw = tokio::fs::read(dir.path().join("detail.jpg")).await.ok();
+        }
+        let pixels = raw.unwrap_or_else(|| source.clone());
+        (qs, assets) = tokio::task::spawn_blocking(move || {
+            figures::crop_page(i, &pixels, &mut qs, &mut assets)?;
+            Ok::<_, Error>((qs, assets))
+        })
+        .await
+        .map_err(|_| Error::unavailable("生成高清配图时中断"))??;
+    }
+    Ok((qs, assets))
 }

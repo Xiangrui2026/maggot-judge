@@ -192,6 +192,13 @@ pub async fn save(
             validate_questions(&questions(&mut tx, &id).await?)?
         }
     }
+    if v.publish {
+        // Publishing a manually corrected exam retires any interrupted extraction.
+        sqlx::query("DELETE FROM analysis_runs WHERE exam=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("UPDATE exams SET settings=?,state=?,version=version+1,error=NULL WHERE id=?")
         .bind(Data(v.settings))
         .bind(if v.publish { "published" } else { "draft" })
@@ -324,4 +331,39 @@ pub async fn duplicate(State(s): State<App>, u: User, Path(source): Path<String>
     }
     tx.commit().await?;
     Ok(Json(json!({"id":target})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Realign {
+    version: i64,
+}
+
+pub async fn realign(
+    State(s): State<App>,
+    u: User,
+    Path(eid): Path<String>,
+    Json(v): Json<Realign>,
+) -> Reply {
+    u.require_teacher()?;
+    let mut tx = write(&s).await?;
+    let e = exam(&mut tx, &eid).await?;
+    e.manage(&u)?;
+    if e.version != v.version {
+        return Err(Error::conflict("试卷已更新，请刷新后再试"));
+    }
+    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=?) AND NOT EXISTS(SELECT 1 FROM attempts WHERE exam=?)")
+        .bind(&eid).bind(&eid).fetch_one(&mut *tx).await?;
+    check(
+        e.state == "draft" && ready,
+        "只能重新定位已保存、尚未发布的草稿配图",
+    )?;
+    enqueue(&mut tx, &eid, &eid).await?;
+    sqlx::query("UPDATE jobs SET figures_only=1 WHERE exam=? AND exam=target")
+        .bind(&eid)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE exams SET state='analyzing',version=version+1,error=NULL, prompt_revision=? WHERE id=?")
+       .bind(e.prompt_revision).bind(&eid).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":eid})))
 }

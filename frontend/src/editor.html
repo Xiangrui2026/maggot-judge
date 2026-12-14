@@ -1,6 +1,36 @@
 <div class="stack editor">
+  @if (pending.length && !locked) {
+    <nav class="panel proof-nav" aria-label="待核对的试题">
+      <div class="row wrap between">
+        <b class="row"><mj-i n="alert" />待核对 {{ pending.length }} 题</b>
+        <span class="muted small">
+          @if (imageCount) {
+            全卷含 {{ imageCount }} 处配图 ·
+          }
+          选题号对照原件，核对后请保存草稿</span
+        >
+      </div>
+      <div class="row wrap proof-jumps">
+        @for (i of pending; track i) {
+          <button
+            type="button"
+            [attr.aria-label]="'核对第 ' + (i + 1) + ' 题'"
+            (click)="jump(i)"
+            [attr.aria-pressed]="comparing === questions[i]"
+          >
+            {{ i + 1 }}
+          </button>
+        }
+      </div>
+    </nav>
+  }
   @for (q of questions; track q; let i = $index) {
-    <section class="panel stack">
+    <section
+      class="panel stack proof-card"
+      [id]="'edit-q-' + (i + 1)"
+      tabindex="-1"
+      [class.proof-current]="comparing === q"
+    >
       <div class="row between wrap">
         <div class="row wrap">
           <b>第 {{ i + 1 }} 题</b>
@@ -56,72 +86,156 @@
           </div>
         }
       </div>
-      @if (q.notice) {
-        <div class="review-notice"><mj-i n="alert" [size]="15" /> {{ q.notice }}</div>
-      }
-      <mj-rich
-        [label]="'第 ' + (i + 1) + ' 题题干'"
-        [(value)]="q.text"
-        [question]="q"
-        [exam]="exam"
-        [pages]="pages"
-        [version]="version"
-        [locked]="locked"
-        placeholder="点击编辑题干，可插入图表和公式"
-      />
-      @if (q.kind === 'written') {
-        <mj-rich
-          label="参考答案与评分标准"
-          [(value)]="q.rubric"
-          [locked]="locked"
-          placeholder="填写参考解法、评分要点和各步骤分值"
-        />
-      } @else {
-        <p class="muted small">
-          点击字母标记正确答案{{ q.kind === 'multi' ? '，可选多个' : '' }}。{{
-            q.kind === 'multi' ? '漏选分仅在选择了部分正确项且无错选时生效。' : ''
-          }}
-        </p>
-        <mj-rich
-          label="学生可见的本题分析"
-          [(value)]="q.rubric"
-          [locked]="locked"
-          placeholder="填写解题思路和常见错误"
-        />
-        <div class="opts-grid">
-          @for (opt of q.options; track $index; let j = $index) {
-            <div class="row">
-              <button
-                class="letter"
-                [attr.aria-pressed]="q.correct.includes(letter(j))"
-                [attr.aria-label]="'正确答案 ' + letter(j)"
-                (click)="toggle(q, letter(j))"
-                [disabled]="locked"
-              >
-                {{ letter(j) }}
+      @if (pages || q.notice || q.uncertain) {
+        <div class="row wrap between proof-tools">
+          <div class="row wrap">
+            @if (pages) {
+              <button nz-button nzSize="small" (click)="compare(q)" [attr.aria-expanded]="comparing === q">
+                <mj-i n="pdf" />{{ comparing === q ? '收起原件' : '对照原件' }}
               </button>
-              <mj-rich
-                [label]="'选项 ' + letter(j)"
-                [(value)]="q.options[j]"
-                [question]="q"
-                [exam]="exam"
-                [pages]="pages"
-                [version]="version"
-                [locked]="locked || q.kind === 'bool'"
-              />
+              @if (q.page) {
+                <span class="small muted">试卷第 {{ q.page }} 页</span>
+              }
+            }
+            @if (q.figures?.length) {
+              <span class="small muted">{{ q.figures?.length }} 处配图</span>
+            }
+          </div>
+          @if (!locked) {
+            <div class="row wrap">
+              @if (q.uncertain) {
+                <button nz-button nzSize="small" (click)="q.uncertain = false">
+                  <mj-i n="ok" />标为已核对
+                </button>
+              } @else {
+                <button nz-button nzType="link" nzSize="small" (click)="q.uncertain = true">
+                  {{ q.notice ? '恢复待核对' : '标记待核对' }}
+                </button>
+              }
+              @if (comparing === q && pending.length > (q.uncertain ? 1 : 0)) {
+                <button nz-button nzType="link" nzSize="small" (click)="next(i)">
+                  下一处<mj-i n="right" />
+                </button>
+              }
             </div>
           }
         </div>
-        @if (!locked && q.kind !== 'bool') {
-          <div class="row">
-            <button nz-button nzSize="small" (click)="q.options.push('')" [disabled]="q.options.length >= 12">
-              添加选项</button
-            ><button nz-button nzSize="small" [disabled]="q.options.length <= 2" (click)="removeOption(q)">
-              移除末项
-            </button>
-          </div>
-        }
       }
+      @if (q.notice && q.uncertain) {
+        <div class="review-notice"><mj-i n="alert" [size]="15" /> {{ q.notice }}</div>
+      } @else if (q.notice) {
+        <details class="small muted">
+          <summary>已核对 · 查看原提示</summary>
+          {{ q.notice }}
+        </details>
+      }
+      <div [class.proof-pair]="comparing === q && pages">
+        @if (comparing === q && pages) {
+          <aside class="proof-original">
+            <div class="row wrap gap4">
+              <button
+                nz-button
+                nzSize="small"
+                [nzType]="source === 'paper' ? 'primary' : 'default'"
+                (click)="source = 'paper'"
+              >
+                试题卷
+              </button>
+              <button
+                nz-button
+                nzSize="small"
+                [nzType]="source === 'key' ? 'primary' : 'default'"
+                (click)="source = 'key'"
+              >
+                参考答案
+              </button>
+              @if (source === 'key' && q.key_pages?.length) {
+                <span class="muted small">对应第 {{ q.key_pages?.join('、') }} 页</span>
+              }
+            </div>
+            <mj-pdf
+              [src]="'/api/exams/' + exam + '/files/' + source"
+              [page]="source === 'paper' ? q.page || 1 : q.key_pages?.[0] || 1"
+              [title]="source === 'paper' ? '试题卷' : '参考答案'"
+            />
+          </aside>
+        }
+        <div class="stack proof-question">
+          <mj-rich
+            [label]="'第 ' + (i + 1) + ' 题题干'"
+            [(value)]="q.text"
+            [question]="q"
+            [exam]="exam"
+            [pages]="pages"
+            [version]="version"
+            [locked]="locked"
+            placeholder="点击编辑题干，可插入图表和公式"
+          />
+          @if (q.kind === 'written') {
+            <mj-rich
+              label="参考答案与评分标准"
+              [(value)]="q.rubric"
+              [locked]="locked"
+              placeholder="填写参考解法、评分要点和各步骤分值"
+            />
+          } @else {
+            <p class="muted small">
+              点击字母标记正确答案{{ q.kind === 'multi' ? '，可选多个' : '' }}。{{
+                q.kind === 'multi' ? '漏选分仅在选择了部分正确项且无错选时生效。' : ''
+              }}
+            </p>
+            <mj-rich
+              label="学生可见的本题分析"
+              [(value)]="q.rubric"
+              [locked]="locked"
+              placeholder="填写解题思路和常见错误"
+            />
+            <div class="opts-grid">
+              @for (opt of q.options; track $index; let j = $index) {
+                <div class="row">
+                  <button
+                    class="letter"
+                    [attr.aria-pressed]="q.correct.includes(letter(j))"
+                    [attr.aria-label]="'正确答案 ' + letter(j)"
+                    (click)="toggle(q, letter(j))"
+                    [disabled]="locked"
+                  >
+                    {{ letter(j) }}
+                  </button>
+                  <mj-rich
+                    [label]="'选项 ' + letter(j)"
+                    [(value)]="q.options[j]"
+                    [question]="q"
+                    [exam]="exam"
+                    [pages]="pages"
+                    [version]="version"
+                    [locked]="locked || q.kind === 'bool'"
+                  />
+                </div>
+              }
+            </div>
+            @if (!locked && q.kind !== 'bool') {
+              <div class="row">
+                <button
+                  nz-button
+                  nzSize="small"
+                  (click)="q.options.push('')"
+                  [disabled]="q.options.length >= 12"
+                >
+                  添加选项</button
+                ><button
+                  nz-button
+                  nzSize="small"
+                  [disabled]="q.options.length <= 2"
+                  (click)="removeOption(q)"
+                >
+                  移除末项
+                </button>
+              </div>
+            }
+          }
+        </div>
+      </div>
     </section>
   }
   @if (!locked) {

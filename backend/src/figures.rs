@@ -86,40 +86,49 @@ fn clip(image: &image::DynamicImage, rect: Rect) -> Result<Vec<u8>> {
 pub type Asset = (Figure, Vec<u8>);
 pub fn materialize(pages: &[Vec<u8>], qs: &mut [Question]) -> Result<Vec<Asset>> {
     let mut assets = vec![];
-    let mut total = 0;
     for (i, bytes) in pages.iter().enumerate() {
-        let mut source = None;
-        for q in qs.iter_mut() {
-            for f in &mut q.figures {
-                if f.page as usize != i + 1 {
-                    continue;
-                }
-                if let Some((stored, _)) = assets
-                    .iter()
-                    .find(|(a, _): &&Asset| a.page == f.page && a.rect == f.rect)
-                {
-                    f.id.clone_from(&stored.id);
-                    continue;
-                }
-                let jpeg = if f.rect == WHOLE {
-                    bytes.clone()
-                } else {
-                    if source.is_none() {
-                        source = Some(decode(bytes)?);
-                    }
-                    clip(source.as_ref().unwrap(), f.rect)?
-                };
-                total += jpeg.len();
-                check(
-                    assets.len() < 400 && total <= 48 * 1024 * 1024,
-                    "插图过多，请将试卷分成多场或缩小图片范围",
-                )?;
-                f.id = id();
-                assets.push((f.clone(), jpeg));
-            }
-        }
+        crop_page(i, bytes, qs, &mut assets)?;
     }
     Ok(assets)
+}
+pub(crate) fn crop_page(
+    i: usize,
+    bytes: &[u8],
+    qs: &mut [Question],
+    assets: &mut Vec<Asset>,
+) -> Result<()> {
+    let mut total: usize = assets.iter().map(|(_, b)| b.len()).sum();
+    let mut source = None;
+    for q in qs.iter_mut() {
+        for f in &mut q.figures {
+            if f.page as usize != i + 1 {
+                continue;
+            }
+            if let Some((stored, _)) = assets
+                .iter()
+                .find(|(a, _): &&Asset| a.page == f.page && a.rect == f.rect)
+            {
+                f.id.clone_from(&stored.id);
+                continue;
+            }
+            let jpeg = if f.rect == WHOLE {
+                bytes.to_vec()
+            } else {
+                if source.is_none() {
+                    source = Some(decode(bytes)?);
+                }
+                clip(source.as_ref().unwrap(), f.rect)?
+            };
+            total += jpeg.len();
+            check(
+                assets.len() < 400 && total <= 48 * 1024 * 1024,
+                "插图过多，请将试卷分成多场或缩小图片范围",
+            )?;
+            f.id = id();
+            assets.push((f.clone(), jpeg));
+        }
+    }
+    Ok(())
 }
 async fn insert(
     c: &mut SqliteConnection,

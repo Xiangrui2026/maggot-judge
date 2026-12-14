@@ -223,10 +223,11 @@ export interface Question {
   correct: string[];
   rubric: string;
   page?: number;
+  key_pages?: number[];
   uncertain?: boolean;
 }
 export interface AnalysisProgress {
-  stage: 'queued' | 'render' | 'outline' | 'answers' | 'match' | 'extract' | 'validate' | 'score';
+  stage: 'queued' | 'render' | 'outline' | 'answers' | 'match' | 'extract' | 'figures' | 'validate' | 'score';
   done: number;
   total: number;
   detail: string;
@@ -558,6 +559,13 @@ export class PdfViewer implements OnChanges, OnDestroy {
       if (token === this.token) this.state = '预览不可用，请下载 PDF 查看';
     }
   }
+  jump(field: HTMLInputElement) {
+    const page = Number(field.value.trim());
+    if (Number.isInteger(page) && page >= 1 && page <= this.pages && page !== this.num) {
+      void this.show(page);
+    }
+    field.value = String(this.num);
+  }
   async show(n: number) {
     if (!this.doc) return;
     const token = ++this.token;
@@ -576,7 +584,10 @@ export class PdfViewer implements OnChanges, OnDestroy {
       canvas.height = viewport.height;
       this.render = page.render({ canvas, viewport });
       await this.render.promise;
-      if (token === this.token) this.state = '';
+      if (token === this.token) {
+        this.state = '';
+        canvas.parentElement?.scrollTo({ left: 0, top: 0 });
+      }
     } catch {
       if (token === this.token) this.state = '预览不可用，请下载 PDF 查看';
     }
