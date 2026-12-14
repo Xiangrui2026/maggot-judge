@@ -99,6 +99,34 @@ impl Vault {
         let secret = self.decrypt(&id, &context(&provider, &endpoint), &model, data)?;
         Vision::new(&provider, model, secret, &endpoint)
     }
+    /// An explicit smoke-test selection must never fall back to live task
+    /// assignments or write new ones, even if no matching model exists.
+    pub async fn diagnostics(&self, db: &SqlitePool, args: &[String]) -> Result<[Vision; 4]> {
+        let selected = match args {
+            [] => None,
+            [provider, model] => {
+                let ids: Vec<String> =
+                    sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=?")
+                        .bind(provider)
+                        .bind(model)
+                        .fetch_all(db)
+                        .await?;
+                check(
+                    ids.len() == 1,
+                    "找不到唯一匹配的测试模型，请核对服务商和模型名称",
+                )?;
+                ids.into_iter().next()
+            }
+            _ => return Err(Error::bad("指定测试模型时请同时填写服务商和模型名称")),
+        };
+        let id = selected.as_deref();
+        Ok([
+            self.model(db, "analyze", id).await?,
+            self.model(db, "read", id).await?,
+            self.model(db, "grade", id).await?,
+            self.model(db, "calculate", id).await?,
+        ])
+    }
     pub async fn analysis(&self, db: &SqlitePool) -> Result<Box<dyn ai::Analysis>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
@@ -311,6 +339,20 @@ async fn upgrades_keep_existing_credentials_assignments_and_student_records() {
     for task in ["analyze", "grade", "read", "calculate"] {
         vault.model(&db, task, None).await.unwrap();
     }
+    let chosen = ["deepseek".to_string(), "deepseek-flash".to_string()];
+    assert!(vault.diagnostics(&db, &chosen[..1]).await.is_err());
+    assert!(
+        vault
+            .diagnostics(&db, &["openai".into(), "missing".into()])
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE tasks SET profile=NULL")
+        .execute(&db)
+        .await
+        .unwrap();
+    vault.diagnostics(&db, &chosen).await.unwrap();
+    assert!(vault.diagnostics(&db, &[]).await.is_err());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT score FROM attempts WHERE id='r'")
             .fetch_one(&db)

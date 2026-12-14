@@ -69,7 +69,7 @@ pub fn overlaps(a: Rect, b: Rect) -> f64 {
     ]);
     both / (area(a) + area(b) - both).max(1.)
 }
-fn inset(r: Rect, d: u16) -> Rect {
+fn expand(r: Rect, d: u16) -> Rect {
     [
         r[0].saturating_sub(d),
         r[1].saturating_sub(d),
@@ -139,6 +139,43 @@ impl Sheet {
             (a * w).div_ceil(1000) as usize,
             (b * h).div_ceil(1000) as usize,
         ]
+    }
+    // The white gap between a figure and adjacent text can be narrower than
+    // the desired margin. Walk just the *new* strips in the same coordinate
+    // grid used by the JPEG cropper. A collision puts that edge halfway across
+    // the available gap and never erases ink inside the verified content.
+    fn padded(&self, content: Rect) -> Rect {
+        const MARGIN: u16 = 4;
+        let pixels = self.gray.as_raw();
+        let width = self.gray.width() as usize;
+        let mut out = expand(content, MARGIN);
+        let [x, y, right, bottom] = self.pixels(out);
+        for (edge, border) in out.iter_mut().enumerate() {
+            let mut last = self.pixels(content)[edge];
+            for d in 1..=MARGIN {
+                let next = self.pixels(expand(content, d))[edge];
+                let (a, b) = (last.min(next), last.max(next));
+                let clear = if edge % 2 == 0 {
+                    (y..bottom).all(|j| {
+                        pixels[j * width + a..j * width + b]
+                            .iter()
+                            .all(|&p| p >= 170)
+                    })
+                } else {
+                    (a..b).all(|j| {
+                        pixels[j * width + x..j * width + right]
+                            .iter()
+                            .all(|&p| p >= 170)
+                    })
+                };
+                if !clear {
+                    *border = expand(content, d / 2)[edge];
+                    break;
+                }
+                last = next;
+            }
+        }
+        out
     }
     pub fn refine(&self, coarse: Rect, embedded: &[Rect]) -> Option<Rect> {
         if !useful(coarse) {
@@ -211,15 +248,12 @@ impl Sheet {
         // Avoid removing faint lines, pale photos and labels. Trim only modest excess.
         let xpad = (x1 - x0) / 5;
         let ypad = (y1 - y0) / 5;
-        let rect = inset(
-            [
-                (l.min(x0 + xpad) * 1000 / w) as u16,
-                (t.min(y0 + ypad) * 1000 / h) as u16,
-                (a.max(x1 - xpad) * 1000).div_ceil(w) as u16,
-                (b.max(y1 - ypad) * 1000).div_ceil(h) as u16,
-            ],
-            4,
-        );
+        let rect = self.padded([
+            (l.min(x0 + xpad) * 1000 / w) as u16,
+            (t.min(y0 + ypad) * 1000 / h) as u16,
+            (a.max(x1 - xpad) * 1000).div_ceil(w) as u16,
+            (b.max(y1 - ypad) * 1000).div_ceil(h) as u16,
+        ]);
         useful(rect).then_some(rect)
     }
     // Rulers and boxes exist ONLY on model input copies, never on final crops.
@@ -318,5 +352,50 @@ fn label(canvas: &mut RgbImage, n: u32, x: u32, y: u32, c: Rgb<u8>) {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    fn sheet(width: u32, height: u32) -> Sheet {
+        Sheet {
+            gray: GrayImage::from_pixel(width, height, Luma([255])),
+            rgb: RgbImage::new(width, height),
+        }
+    }
+    #[test]
+    fn padding_respects_four_neighbours_and_page_edges() {
+        let mut page = sheet(1000, 1000);
+        let content = [160, 233, 841, 291];
+        assert_eq!(page.padded(content), [156, 229, 845, 295]);
+        assert_eq!(page.padded([1, 0, 999, 998]), figures::WHOLE);
+        for (x, y) in [(157, 244), (370, 229), (841, 256), (350, 292)] {
+            page.gray.put_pixel(x, y, Luma([0]));
+        }
+        assert_eq!(page.padded(content), [159, 231, 841, 292]);
+    }
+
+    #[test]
+    fn refining_a_wide_table_does_not_pull_in_rows_of_prose() {
+        // The rule and the nearest text are less than 4/1000 page height
+        // apart. Use a non-square page and the final crop resolution.
+        let mut page = sheet(2319, 3000);
+        for x in 265..2044 {
+            for y in [701, 702, 870, 871] {
+                page.gray.put_pixel(x, y, Luma([0]));
+            }
+            if x % 16 < 5 {
+                for y in (669..691).chain(882..905) {
+                    page.gray.put_pixel(x, y, Luma([36]));
+                }
+            }
+        }
+        let rect = page.refine([113, 232, 883, 292], &[]).unwrap();
+        let [left, top, right, bottom] = page.pixels(rect);
+        assert!(left < 265 && right > 2044);
+        assert!(top > 690 && top < 701, "{rect:?}");
+        assert!(bottom > 872 && bottom <= 882, "{rect:?}");
     }
 }

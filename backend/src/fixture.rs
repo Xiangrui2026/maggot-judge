@@ -86,8 +86,14 @@ pub fn dense(pages: usize) -> Vec<u8> {
     repeated(&stream, pages)
 }
 
-pub async fn smoke(s: &crate::App) -> crate::Result<()> {
-    use crate::{check, domain::*, papers::images};
+pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Result<()> {
+    use crate::{
+        ai::{Analysis, Calculator},
+        check,
+        domain::*,
+        papers::images,
+    };
+    let [model, reader, grader, calculator] = models;
     let (paper, words) = crate::papers::render(s, &illustrated(), true).await?;
     let layout = crate::layout::detect(&paper, &words)?;
     check(layout.regions.len() >= 3, "原卷版面检测失败")?;
@@ -101,7 +107,9 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
     .await?;
     let sheet = images(
         s,
-        &pdf(&["1. My answer: B", "2. Divide both sides by 2. x = 6/2 = 3."]),
+        // The wrong choice is intentional. A reader inferring the answer from
+        // the question instead of reading the sheet must fail this test.
+        &pdf(&["1. My answer: A", "2. Divide both sides by 2. x = 6/2 = 3."]),
     )
     .await?;
     // Exercise the real checkpointed recognition and marking path without
@@ -117,7 +125,6 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
     sqlx::query("INSERT INTO exams(id, owner,author,settings,state,created,paper_source,key_source) VALUES('exam','test','test','{}','published',1,'test','test')").execute(&pool).await?;
     sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES('sheet','exam','test','test',1,'queued',1,2)").execute(&pool).await?;
     let agent = crate::agent::Run::isolated(&pool, "exam").await?;
-    let model = s.vault.analysis(&s.db).await?;
     let input = crate::ai::AnalysisInput {
         paper: &paper,
         key: &key,
@@ -126,7 +133,7 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         system: crate::prompts::DEFAULT,
         layout: &layout,
     };
-    let mut q = agent.process(model.as_ref(), input).await?;
+    let mut q = agent.process(&model, input).await?;
     if let Some(planner) = model.planner() {
         agent
             .align(
@@ -161,16 +168,16 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
     );
     crate::figures::replace_assets(&mut *pool.acquire().await?, "exam", &assets).await?;
     let run = crate::grading::Run::start(&pool, "exam", "sheet", 1, &q, &sheet).await?;
-    let reader = s.vault.recognition(&s.db).await?;
-    let scan = run.scan(reader.as_ref(), &q, &sheet).await?;
+    let scan = run.scan(&reader, &q, &sheet).await?;
     let ans = scan.answers;
     check(
-        scan.warning.is_none() && objective(&q, &ans)? == 200,
+        scan.warning.is_none()
+            && ans.get(&1).is_some_and(|v| v == &["A"])
+            && objective(&q, &ans)? == 0,
         "识别未通过",
     )?;
     println!("Recognition OK");
-    let grader = s.vault.grading(&s.db).await?;
-    let marks = run.written(grader.as_ref(), &q, &sheet).await?.marks;
+    let marks = run.written(&grader, &q, &sheet).await?.marks;
     check(subjective(&q, &marks)? == 500, "评分未通过")?;
     println!("Grading OK");
     let settings=serde_json::from_value::<Settings>(serde_json::json!({
@@ -178,14 +185,9 @@ pub async fn smoke(s: &crate::App) -> crate::Result<()> {
         "leaderboard":false,"rules":"第 1 题原始分乘以 2，第 2 题原始分乘以 3，两项相加。","maximum":19
     })).unwrap();
     let (_, _, rows) = breakdown(&q, &ans, &marks)?;
-    let result = s
-        .vault
-        .calculator(&s.db)
-        .await?
-        .calculate(&settings, &rows)
-        .await?;
+    let result = calculator.calculate(&settings, &rows).await?;
     result.validate(&settings)?;
-    check(cents(result.score) == 1900, "折算未通过")?;
+    check(cents(result.score) == 1500, "折算未通过")?;
     println!("Markdown conversion OK");
     Ok(())
 }

@@ -230,7 +230,12 @@ async fn main() -> anyhow::Result<()> {
         rendering: tokio::sync::Semaphore::new(2),
     });
     if env::args().nth(1).as_deref() == Some("--ai-smoke") {
-        return progress::diagnose(fixture::smoke(&s))
+        let models = s
+            .vault
+            .diagnostics(&s.db, &env::args().skip(2).collect::<Vec<_>>())
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        return progress::diagnose(fixture::smoke(&s, models))
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.message));
     }
