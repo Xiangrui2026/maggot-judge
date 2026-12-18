@@ -5,7 +5,6 @@ mod auth;
 mod checkpoint;
 mod db;
 mod domain;
-mod endpoints;
 mod error;
 mod exams;
 mod feedback;
@@ -22,7 +21,6 @@ mod printed;
 mod progress;
 mod prompts;
 mod rich;
-mod stream;
 mod vault;
 mod worker;
 

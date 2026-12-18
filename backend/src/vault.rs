@@ -225,7 +225,7 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
             && model != secret,
         "请填写模型名称，不要在此处填写密钥",
     )?;
-    let endpoint = endpoints::normalize(&v.provider, &v.endpoint)?;
+    let endpoint = multi_llm_lib::endpoints::normalize(&v.provider, &v.endpoint)?;
     check(
         !endpoint.contains(secret) && !endpoint.contains("sk-"),
         "请勿在服务地址中包含密钥",

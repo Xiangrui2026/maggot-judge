@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.98"
 
 [dependencies]
+multi-llm-lib = { git = "https://github.com/Xiangrui2026/multi-llm-lib", rev = "800a29f37e4e7e2e8ed998ee7226ad38710e04c0" }
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }

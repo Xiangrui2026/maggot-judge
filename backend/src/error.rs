@@ -67,6 +67,19 @@ impl Error {
         matches!(self.recovery, Recovery::Retry | Recovery::SplitOrRetry)
     }
 }
+impl From<multi_llm_lib::Error> for Error {
+    fn from(err: multi_llm_lib::Error) -> Self {
+        let mut result = if err.can_retry() {
+            Self::unavailable(&err.message)
+        } else {
+            Self::bad(&err.message)
+        };
+        if err.can_split() {
+            result = result.with_split()
+        }
+        result
+    }
+}
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
         if matches!(e, sqlx::Error::RowNotFound) {
@@ -99,7 +112,7 @@ fn retries_are_independent_of_operator_wording() {
     let split = Error::batch("gateway limit 超时").context("答卷");
     assert!(limited.can_retry() && !limited.can_split());
     assert!(split.can_retry() && split.can_split());
-    let length = crate::stream::complete("length").unwrap_err();
+    let length = Error::from(multi_llm_lib::complete("length").unwrap_err());
     assert!(length.can_split() && !length.can_retry());
     let refused = Error::bad("流式请求不支持");
     assert!(!refused.can_retry() && !refused.can_split());
