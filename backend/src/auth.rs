@@ -100,7 +100,7 @@ impl FromRequestParts<App> for Viewer {
             return Ok(Self(None));
         }
         let Some((sub, sid)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT subject,sid FROM sessions WHERE digest=? AND expires>?",
+            "SELECT subject,sid FROM sessions WHERE digest=$1 AND expires>$2",
         )
         .bind(digest(&raw))
         .bind(now())
@@ -304,12 +304,12 @@ pub async fn callback(
     };
     let raw = random();
     let mut tx = s.db.begin().await?;
-    sqlx::query("DELETE FROM sessions WHERE expires<=? OR digest=?")
+    sqlx::query("DELETE FROM sessions WHERE expires<=$1 OR digest=$2")
         .bind(now())
         .bind(digest(&cookie(&h, SID)))
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO sessions VALUES(?,?,?,?)")
+    sqlx::query("INSERT INTO sessions VALUES($1,$2,$3,$4)")
         .bind(digest(&raw))
         .bind(c.sub)
         .bind(c.sid)
@@ -324,7 +324,7 @@ pub async fn callback(
 }
 pub async fn logout(State(s): State<App>, h: HeaderMap) -> Result<Response> {
     let dev = s.iam.is_none();
-    sqlx::query("DELETE FROM sessions WHERE digest=?")
+    sqlx::query("DELETE FROM sessions WHERE digest=$1")
         .bind(digest(&cookie(&h, SID)))
         .execute(&s.db)
         .await?;

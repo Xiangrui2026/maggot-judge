@@ -137,16 +137,16 @@ pub(crate) fn crop_page(
     Ok(())
 }
 async fn insert(
-    c: &mut SqliteConnection,
+    c: &mut PgConnection,
     eid: &str,
     f: &Figure,
     bytes: &[u8],
     linked: bool,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO figures(exam,id,page,rect,jpeg,linked) VALUES(?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO figures(exam,id,page,rect,jpeg,linked) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(eid)
         .bind(&f.id)
-        .bind(f.page)
+        .bind(i64::from(f.page))
         .bind(Data(f.rect))
         .bind(bytes)
         .bind(linked)
@@ -154,8 +154,8 @@ async fn insert(
         .await?;
     Ok(())
 }
-pub async fn replace_assets(c: &mut SqliteConnection, eid: &str, assets: &[Asset]) -> Result<()> {
-    sqlx::query("DELETE FROM figures WHERE exam=?")
+pub async fn replace_assets(c: &mut PgConnection, eid: &str, assets: &[Asset]) -> Result<()> {
+    sqlx::query("DELETE FROM figures WHERE exam=$1")
         .bind(eid)
         .execute(&mut *c)
         .await?;
@@ -164,13 +164,13 @@ pub async fn replace_assets(c: &mut SqliteConnection, eid: &str, assets: &[Asset
     }
     Ok(())
 }
-pub async fn store_pages(c: &mut SqliteConnection, eid: &str, pages: &[Vec<u8>]) -> Result<()> {
-    sqlx::query("DELETE FROM paper_pages WHERE exam=?")
+pub async fn store_pages(c: &mut PgConnection, eid: &str, pages: &[Vec<u8>]) -> Result<()> {
+    sqlx::query("DELETE FROM paper_pages WHERE exam=$1")
         .bind(eid)
         .execute(&mut *c)
         .await?;
     for (i, bytes) in pages.iter().enumerate() {
-        sqlx::query("INSERT INTO paper_pages(exam,page,jpeg) VALUES(?,?,?)")
+        sqlx::query("INSERT INTO paper_pages(exam,page,jpeg) VALUES($1,$2,$3)")
             .bind(eid)
             .bind(i as i64 + 1)
             .bind(bytes.as_slice())
@@ -182,9 +182,9 @@ pub async fn store_pages(c: &mut SqliteConnection, eid: &str, pages: &[Vec<u8>])
 
 // An imported bank item keeps an independent image snapshot, scoped to the new exam.
 // A borrowed id is usable only when it belongs to the same teacher.
-pub async fn link(c: &mut SqliteConnection, e: &Exam, qs: &[Question]) -> Result<()> {
+pub async fn link(c: &mut PgConnection, e: &Exam, qs: &[Question]) -> Result<()> {
     let mut seen = HashSet::new();
-    sqlx::query("UPDATE figures SET linked=0 WHERE exam=? AND linked=1")
+    sqlx::query("UPDATE figures SET linked=false WHERE exam=$1 AND linked=true")
         .bind(&e.id)
         .execute(&mut *c)
         .await?;
@@ -195,24 +195,24 @@ pub async fn link(c: &mut SqliteConnection, e: &Exam, qs: &[Question]) -> Result
                 continue;
             }
             let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT length(jpeg) FROM figures WHERE exam=? AND id=? AND page=? AND rect=?",
+                "SELECT length(jpeg)::bigint FROM figures WHERE exam=$1 AND id=$2 AND page=$3 AND rect::jsonb=$4::jsonb",
             )
             .bind(&e.id)
             .bind(&f.id)
-            .bind(f.page)
+            .bind(i64::from(f.page))
             .bind(Data(f.rect))
             .fetch_optional(&mut *c)
             .await?;
             let size = if let Some(size) = existing {
-                sqlx::query("UPDATE figures SET linked=1 WHERE exam=? AND id=?")
+                sqlx::query("UPDATE figures SET linked=true WHERE exam=$1 AND id=$2")
                     .bind(&e.id)
                     .bind(&f.id)
                     .execute(&mut *c)
                     .await?;
                 size
             } else {
-                let jpeg:Vec<u8>=sqlx::query_scalar("SELECT f.jpeg FROM figures f JOIN exams e ON e.id=f.exam WHERE f.id=? AND e.owner=? AND f.page=? AND f.rect=? AND f.linked=1 LIMIT 1")
-                .bind(&f.id).bind(&e.owner).bind(f.page).bind(Data(f.rect)).fetch_optional(&mut *c).await?
+                let jpeg:Vec<u8>=sqlx::query_scalar("SELECT f.jpeg FROM figures f JOIN exams e ON e.id=f.exam WHERE f.id=$1 AND e.owner=$2 AND f.page=$3 AND f.rect::jsonb=$4::jsonb AND f.linked=true LIMIT 1")
+                .bind(&f.id).bind(&e.owner).bind(i64::from(f.page)).bind(Data(f.rect)).fetch_optional(&mut *c).await?
                 .ok_or_else(||Error::bad(format!("第 {} 题的插图不存在或已失效，请重新框选",i+1)))?;
                 insert(c, &e.id, f, &jpeg, true).await?;
                 jpeg.len() as i64
@@ -224,7 +224,7 @@ pub async fn link(c: &mut SqliteConnection, e: &Exam, qs: &[Question]) -> Result
             )?;
         }
     }
-    sqlx::query("DELETE FROM figures WHERE exam=? AND linked=0")
+    sqlx::query("DELETE FROM figures WHERE exam=$1 AND linked=false")
         .bind(&e.id)
         .execute(c)
         .await?;
@@ -260,13 +260,14 @@ pub async fn download(
             return Err(Error::missing());
         }
     }
-    let bytes: Vec<u8> =
-        sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND (linked=1 OR ?)")
-            .bind(eid)
-            .bind(asset)
-            .bind(owner)
-            .fetch_one(&mut *c)
-            .await?;
+    let bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT jpeg FROM figures WHERE exam=$1 AND id=$2 AND (linked=true OR $3)",
+    )
+    .bind(eid)
+    .bind(asset)
+    .bind(owner)
+    .fetch_one(&mut *c)
+    .await?;
     Ok(jpeg(bytes))
 }
 
@@ -279,16 +280,17 @@ pub async fn page(
     let e = exam(&mut c, &eid).await?;
     e.manage(&u)?;
     check((1..=50).contains(&n), "请选择有效的原卷页码")?;
-    if let Some(bytes) = sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=? AND page=?")
-        .bind(&eid)
-        .bind(n)
-        .fetch_optional(&mut *c)
-        .await?
+    if let Some(bytes) =
+        sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=$1 AND page=$2")
+            .bind(&eid)
+            .bind(i64::from(n))
+            .fetch_optional(&mut *c)
+            .await?
     {
         return Ok(jpeg(bytes));
     }
     // On-demand compatibility for exams created before page images were stored.
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM paper_pages WHERE exam=?")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM paper_pages WHERE exam=$1")
         .bind(&eid)
         .fetch_one(&mut *c)
         .await?;
@@ -317,13 +319,13 @@ pub struct Crop {
     page: u32,
     rect: Rect,
 }
-async fn editable(c: &mut SqliteConnection, u: &User, eid: &str, v: i64) -> Result<()> {
+async fn editable(c: &mut PgConnection, u: &User, eid: &str, v: i64) -> Result<()> {
     let e = exam(c, eid).await?;
     e.manage(u)?;
     if e.version != v {
         return Err(Error::conflict("试卷已更新，请刷新后重新框选"));
     }
-    let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attempts WHERE exam=?)")
+    let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attempts WHERE exam=$1)")
         .bind(eid)
         .fetch_one(&mut *c)
         .await?;
@@ -344,11 +346,12 @@ pub async fn crop(
     )?;
     let mut c = s.db.begin().await?;
     editable(&mut c, &u, &eid, input.version).await?;
-    let bytes: Vec<u8> = sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=? AND page=?")
-        .bind(&eid)
-        .bind(input.page)
-        .fetch_one(&mut *c)
-        .await?;
+    let bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=$1 AND page=$2")
+            .bind(&eid)
+            .bind(i64::from(input.page))
+            .fetch_one(&mut *c)
+            .await?;
     c.commit().await?;
     let f = Figure {
         id: id(),
@@ -363,7 +366,7 @@ pub async fn crop(
     let mut tx = write(&s).await?;
     editable(&mut tx, &u, &eid, input.version).await?;
     let (count, total): (i64, i64) = sqlx::query_as(
-        "SELECT count(*),coalesce(sum(length(jpeg)),0) FROM figures WHERE exam=? AND linked=0",
+        "SELECT count(*),coalesce(sum(length(jpeg)),0) FROM figures WHERE exam=$1 AND linked=false",
     )
     .bind(&eid)
     .fetch_one(&mut *tx)
@@ -380,7 +383,7 @@ pub async fn crop(
 /// Fetch only the linked crops of this question, preserving the original marker
 /// numbers even when a previous release auto-attached a page fragment.
 pub async fn grading_images(
-    pool: &SqlitePool,
+    pool: &PgPool,
     eid: &str,
     q: &Question,
 ) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
@@ -388,7 +391,7 @@ pub async fn grading_images(
     let mut bytes = Vec::new();
     for (i, f) in q.figures.iter().enumerate().filter(|(_, f)| !legacy(f)) {
         let jpeg: Vec<u8> =
-            sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=? AND id=? AND linked=1")
+            sqlx::query_scalar("SELECT jpeg FROM figures WHERE exam=$1 AND id=$2 AND linked=true")
                 .bind(eid)
                 .bind(&f.id)
                 .fetch_one(pool)

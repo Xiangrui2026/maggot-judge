@@ -114,16 +114,9 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
     .await?;
     // Exercise the real checkpointed recognition and marking path without
     // creating users, attempts or jobs in the operator's database.
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    sqlx::migrate!()
-        .run(&pool)
-        .await
-        .map_err(|_| crate::Error::bad("创建临时测试库失败"))?;
+    let pool = crate::pg::diagnostic().await?;
     sqlx::query("INSERT INTO exams(id, owner,author,settings,state,created,paper_source,key_source) VALUES('exam','test','test','{}','published',1,'test','test')").execute(&pool).await?;
-    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES('sheet','exam','test','test',1,'queued',1,2)").execute(&pool).await?;
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES('sheet','exam','test','test',true,'queued',1,2)").execute(&pool).await?;
     let agent = crate::agent::Run::isolated(&pool, "exam").await?;
     let input = crate::ai::AnalysisInput {
         catalog: &Default::default(),

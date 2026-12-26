@@ -176,12 +176,7 @@ async fn aligned_pair_uses_physical_pages_and_keeps_the_key_check_on_resume() {
             }
         }
     }
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
+    let pool = crate::pg::open(true).await.unwrap();
     sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES('paired','t','t','{}','analyzing',1,'paper','key')").execute(&pool).await.unwrap();
     let run = crate::agent::Run::isolated(&pool, "paired").await.unwrap();
     let (p, k) = books();

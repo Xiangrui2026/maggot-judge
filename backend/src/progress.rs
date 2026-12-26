@@ -13,7 +13,7 @@ type Message = std::result::Result<Event, Infallible>;
 type Sender = tokio::sync::mpsc::Sender<Message>;
 #[derive(Clone)]
 enum Sink {
-    Job(SqlitePool, i64),
+    Job(PgPool, i64),
     Preview(Sender),
     Smoke,
 }
@@ -23,7 +23,7 @@ tokio::task_local! {
 pub async fn diagnose<T>(work: impl Future<Output = T>) -> T {
     ACTIVE.scope(Sink::Smoke, work).await
 }
-pub async fn during<T>(db: &SqlitePool, job: i64, work: impl Future<Output = T>) -> T {
+pub async fn during<T>(db: &PgPool, job: i64, work: impl Future<Output = T>) -> T {
     ACTIVE.scope(Sink::Job(db.clone(), job), work).await
 }
 // Called at most once every few seconds from the decoder and never with model text.
@@ -42,7 +42,7 @@ pub async fn pulse(phase: &'static str, streamed: bool, bytes: usize) {
             }
         }
         Sink::Job(db, seq) => {
-            let _ = sqlx::query("UPDATE jobs SET pulse=? WHERE seq=?")
+            let _ = sqlx::query("UPDATE jobs SET pulse=$1 WHERE seq=$2")
                 .bind(Data(p))
                 .bind(seq)
                 .execute(&db)
@@ -94,12 +94,12 @@ pub async fn preview(
     Ok(res)
 }
 
-pub async fn sheets(c: &mut SqliteConnection, exam: &str) -> Result<Value> {
+pub async fn sheets(c: &mut PgConnection, exam: &str) -> Result<Value> {
     let rows:Vec<(String,Data<Value>)>=sqlx::query_as(
-     "SELECT j.target,json_set(coalesce(g.progress,'{}'),'$.tries',j.tries,'$.due',j.due,'$.pulse',json(j.pulse),
-       '$.updated',coalesce(g.updated,0),'$.saved',(SELECT count(*) FROM grading_parts k WHERE k.attempt=j.target))
+     "SELECT j.target,coalesce(g.progress,'{}')::jsonb || jsonb_build_object('tries',j.tries,'due',j.due,'pulse',j.pulse,
+       'updated',coalesce(g.updated,0),'saved',(SELECT count(*) FROM grading_parts k WHERE k.attempt=j.target))
       FROM jobs j LEFT JOIN grading_runs g ON g.attempt=j.target AND g.job=j.seq
-      WHERE j.exam=? AND j.target<>j.exam ORDER BY j.seq")
+      WHERE j.exam=$1 AND j.target<>j.exam ORDER BY j.seq")
       .bind(exam).fetch_all(c).await?;
     let mut out = json!({});
     for (id, mut p) in rows {

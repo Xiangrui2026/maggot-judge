@@ -8,6 +8,7 @@ mod domain;
 mod error;
 mod exams;
 mod feedback;
+mod pg;
 use error::{Error, check};
 mod figures;
 mod fixture;
@@ -34,7 +35,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, SqliteConnection, SqlitePool};
+use sqlx::{PgConnection, PgPool};
 use std::{
     env,
     sync::Arc,
@@ -54,7 +55,7 @@ fn id() -> String {
 }
 
 struct Service {
-    db: SqlitePool,
+    db: PgPool,
     iam: Option<auth::Iam>,
     source: Option<PgPool>,
     vault: vault::Vault,
@@ -86,7 +87,9 @@ async fn guard(State(s): State<App>, r: Request, next: Next) -> Result<Response>
     Ok(reply)
 }
 async fn health(State(s): State<App>) -> Reply {
-    sqlx::query("SELECT 1").execute(&s.db).await?;
+    sqlx::query("SELECT 1 FROM exams LIMIT 1")
+        .execute(&s.db)
+        .await?;
     if let Some(iam) = &s.iam {
         sqlx::query("SELECT judge.teacher('')")
             .execute(&iam.portal)
@@ -209,8 +212,32 @@ async fn main() -> anyhow::Result<()> {
         )
     };
 
-    let db = db::open(&env::var("JUDGE_DB").unwrap_or_else(|_| "judge.sqlite".into())).await?;
+    let db = pg::open(dev).await?;
     let vault = vault::Vault::open(&db, dev).await?;
+    if env::args().nth(1).as_deref() == Some("--verify-storage") {
+        vault
+            .verify_storage(&db)
+            .await
+            .map_err(|_| anyhow::anyhow!("Profile verification failed"))?;
+        let exams = sqlx::query_as::<_, db::Exam>("SELECT * FROM exams")
+            .fetch_all(&db)
+            .await?;
+        let mut conn = db.acquire().await?;
+        for exam in &exams {
+            db::questions(&mut conn, &exam.id)
+                .await
+                .map_err(|_| anyhow::anyhow!("Question verification failed"))?;
+        }
+        let attempts = sqlx::query_as::<_, db::Attempt>("SELECT * FROM attempts")
+            .fetch_all(&mut *conn)
+            .await?;
+        println!(
+            "Verified {} exams and {} attempts, questions and model profiles",
+            exams.len(),
+            attempts.len()
+        );
+        return Ok(());
+    }
     if env::args().nth(1).as_deref() == Some("--import-config") {
         anyhow::ensure!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM profiles")

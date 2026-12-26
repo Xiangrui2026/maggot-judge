@@ -15,9 +15,7 @@ fn settings(private: bool) -> Value {
 impl Suite {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db = db::open(dir.path().join("test.sqlite").to_str().unwrap())
-            .await
-            .unwrap();
+        let db = pg::open(true).await.unwrap();
         let s = Arc::new(Service {
             db,
             iam: None,
@@ -247,7 +245,7 @@ async fn race_timer_and_scan() {
         409,
     )
     .await;
-    sqlx::query("UPDATE attempts SET deadline=?")
+    sqlx::query("UPDATE attempts SET deadline=$1")
         .bind(now() - 1)
         .execute(&t.s.db)
         .await
@@ -597,7 +595,7 @@ async fn compatible_keys_cannot_be_redirected_or_reused_by_another_endpoint() {
     assert_eq!(models["items"].as_array().unwrap().len(), 2);
     assert!(!models.to_string().contains(&key));
     sqlx::query(
-        "UPDATE profiles SET endpoint='https://example.org/v1/chat/completions' WHERE id=?",
+        "UPDATE profiles SET endpoint='https://example.org/v1/chat/completions' WHERE id=$1",
     )
     .bind(a["id"].as_str().unwrap())
     .execute(&t.s.db)
@@ -1017,7 +1015,7 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
     let _ = agent::Run::start(&t.s, &exam, 112, b"Q", b"B", input.system)
         .await
         .unwrap();
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM analysis_parts WHERE exam=?")
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM analysis_parts WHERE exam=$1")
         .bind(eid)
         .fetch_one(&t.s.db)
         .await

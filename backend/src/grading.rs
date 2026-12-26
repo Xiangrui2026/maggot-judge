@@ -11,7 +11,7 @@ mod index;
 mod marking;
 
 pub struct Run<'a> {
-    db: &'a SqlitePool,
+    db: &'a PgPool,
     target: &'a str,
     exam: &'a str,
     job: i64,
@@ -79,7 +79,7 @@ impl Resumable for Run<'_> {
 }
 impl<'a> Run<'a> {
     pub async fn start(
-        s: &'a SqlitePool,
+        s: &'a PgPool,
         eid: &'a str,
         attempt: &'a str,
         seq: i64,
@@ -104,12 +104,12 @@ impl<'a> Run<'a> {
             digest.update(id.unwrap_or_default())
         }
         let hash = format!("{:x}", digest.finalize());
-        sqlx::query("DELETE FROM grading_runs WHERE attempt=? AND fingerprint<>?")
+        sqlx::query("DELETE FROM grading_runs WHERE attempt=$1 AND fingerprint<>$2")
             .bind(attempt)
             .bind(&hash)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO grading_runs(attempt,fingerprint,job,updated) VALUES(?,?,?,?) ON CONFLICT(attempt) DO UPDATE SET job=excluded.job,updated=excluded.updated")
+        sqlx::query("INSERT INTO grading_runs(attempt,fingerprint,job,updated) VALUES($1,$2,$3,$4) ON CONFLICT(attempt) DO UPDATE SET job=excluded.job,updated=excluded.updated")
       .bind(attempt).bind(hash).bind(seq).bind(now()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Self {

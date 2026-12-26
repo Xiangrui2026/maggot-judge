@@ -109,7 +109,7 @@ async fn recover_scan_and_marks_and_expose_only_progress() {
         )
         .await;
     let aid = batch["id"].as_str().unwrap();
-    let seq: i64 = sqlx::query_scalar("SELECT seq FROM jobs WHERE target=?")
+    let seq: i64 = sqlx::query_scalar("SELECT seq FROM jobs WHERE target=$1")
         .bind(aid)
         .fetch_one(&t.s.db)
         .await
@@ -196,14 +196,14 @@ async fn recover_scan_and_marks_and_expose_only_progress() {
     grading::Run::start(&t.s.db, eid, aid, seq, &qs, &pages[..8])
         .await
         .unwrap();
-    let count = sqlx::query_scalar::<_, i64>("select count(*) from grading_parts where attempt=?")
+    let count = sqlx::query_scalar::<_, i64>("select count(*) from grading_parts where attempt=$1")
         .bind(aid)
         .fetch_one(&t.s.db)
         .await
         .unwrap();
     assert_eq!(count, 0);
     assert!(worker::tick(&t.s).await.unwrap());
-    let count = sqlx::query_scalar::<_, i64>("select count(*) from grading_runs where attempt=?")
+    let count = sqlx::query_scalar::<_, i64>("select count(*) from grading_runs where attempt=$1")
         .bind(aid)
         .fetch_one(&t.s.db)
         .await

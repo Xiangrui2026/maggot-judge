@@ -37,7 +37,7 @@ struct Job {
     figures_only: bool,
 }
 pub async fn tick(s: &App) -> Result<bool> {
-    let Some(j) = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE due<=? ORDER BY seq LIMIT 1")
+    let Some(j) = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE due<=$1 ORDER BY seq LIMIT 1")
         .bind(now())
         .fetch_optional(&s.db)
         .await?
@@ -58,7 +58,7 @@ pub async fn tick(s: &App) -> Result<bool> {
 // analysis. A sheet failure/retry belongs to that sheet alone.
 pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
     let Some(job) = sqlx::query_as::<_, Job>(
-        "SELECT * FROM jobs WHERE due<=? AND exam<>target ORDER BY seq LIMIT 1",
+        "SELECT * FROM jobs WHERE due<=$1 AND exam<>target ORDER BY seq LIMIT 1",
     )
     .bind(now())
     .fetch_optional(&s.db)
@@ -67,7 +67,7 @@ pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
         return Ok(());
     };
     sqlx::query(
-        "UPDATE analysis_runs SET progress=json_set(progress,'$.detail',?),updated=? WHERE job=?",
+        "UPDATE analysis_runs SET progress=jsonb_set(progress::jsonb,'{detail}',to_jsonb($1::text))::json,updated=$2 WHERE job=$3",
     )
     .bind("本批结果已保存。队列正在处理一份答卷，随后继续解析本卷。")
     .bind(now())
@@ -81,31 +81,31 @@ pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
 async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
     if let Err(err) = result {
         let mut tx = write(s).await?;
-        let tries = sqlx::query_scalar::<_, i64>("SELECT tries FROM jobs WHERE seq=?")
+        let tries = sqlx::query_scalar::<_, i64>("SELECT tries FROM jobs WHERE seq=$1")
             .bind(j.seq)
             .fetch_optional(&mut *tx)
             .await?
             .unwrap_or(j.tries);
         if j.exam == j.target {
-            sqlx::query("UPDATE analysis_runs SET progress=json_set(progress,'$.error',?),updated=? WHERE exam=? AND job=?")
+            sqlx::query("UPDATE analysis_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE exam=$3 AND job=$4")
               .bind(&err.message).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
         }
         if j.exam != j.target {
-            sqlx::query("UPDATE grading_runs SET progress=json_set(progress,'$.error',?),updated=? WHERE attempt=? AND job=?").bind(&err.message).bind(now()).bind(&j.target).bind(j.seq).execute(&mut *tx).await?;
+            sqlx::query("UPDATE grading_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE attempt=$3 AND job=$4").bind(&err.message).bind(now()).bind(&j.target).bind(j.seq).execute(&mut *tx).await?;
         }
         if err.can_retry() && tries < 2 {
-            sqlx::query("UPDATE jobs SET tries=tries+1,due=? WHERE seq=?")
+            sqlx::query("UPDATE jobs SET tries=tries+1,due=$1 WHERE seq=$2")
                 .bind(now() + [10, 45][tries as usize])
                 .bind(j.seq)
                 .execute(&mut *tx)
                 .await?;
         } else {
             let query = if j.figures_only {
-                "UPDATE exams SET state='draft',error=?,version=version+1 WHERE id=? AND state='analyzing'"
+                "UPDATE exams SET state='draft',error=$1,version=version+1 WHERE id=$2 AND state='analyzing'"
             } else if j.exam == j.target {
-                "UPDATE exams SET state='failed',error=?,version=version+1 WHERE id=? AND state='analyzing'"
+                "UPDATE exams SET state='failed',error=$1,version=version+1 WHERE id=$2 AND state='analyzing'"
             } else {
-                "UPDATE attempts SET state='failed',error=?,version=version+1 WHERE id=? AND state='queued'"
+                "UPDATE attempts SET state='failed',error=$1,version=version+1 WHERE id=$2 AND state='queued'"
             };
             let message = if j.figures_only {
                 format!(
@@ -113,12 +113,12 @@ async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
                     err.context("配图校对").message
                 )
             } else if let Some(previous) = j.previous_draft.as_ref() {
-                sqlx::query("UPDATE exams SET settings=?,paper_source=?,key_source=?,prompt_revision=? WHERE id=? AND state='analyzing'")
+                sqlx::query("UPDATE exams SET settings=$1,paper_source=$2,key_source=$3,prompt_revision=$4 WHERE id=$5 AND state='analyzing'")
                     .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
                     .bind(previous["key"].as_str()).bind(previous["prompt"].as_i64())
                     .bind(&j.exam).execute(&mut *tx).await?;
                 sqlx::query(
-                    "DELETE FROM documents WHERE exam=? AND slot IN ('new-paper','new-key')",
+                    "DELETE FROM documents WHERE exam=$1 AND slot IN ('new-paper','new-key')",
                 )
                 .bind(&j.exam)
                 .execute(&mut *tx)
@@ -143,8 +143,8 @@ async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
     }
     Ok(())
 }
-async fn done(c: &mut SqliteConnection, seq: i64) -> Result<()> {
-    sqlx::query("DELETE FROM jobs WHERE seq=?")
+async fn done(c: &mut PgConnection, seq: i64) -> Result<()> {
+    sqlx::query("DELETE FROM jobs WHERE seq=$1")
         .bind(seq)
         .execute(c)
         .await?;
@@ -156,7 +156,7 @@ async fn pages(s: &App, j: &Job, slot: &str) -> Result<Vec<Vec<u8>>> {
 }
 async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
     Ok(sqlx::query_scalar(
-        "SELECT pdf FROM documents WHERE exam=? AND slot IN (?,?) ORDER BY (slot=?) LIMIT 1",
+        "SELECT pdf FROM documents WHERE exam=$1 AND slot IN ($2,$3) ORDER BY (slot=$4) LIMIT 1",
     )
     .bind(&j.exam)
     .bind(slot)
@@ -286,10 +286,10 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     }
     let mut tx = write(s).await?;
     if j.previous_draft.is_some() {
-        sqlx::query("UPDATE OR REPLACE documents SET slot=substr(slot,5) WHERE exam=? AND slot IN ('new-paper','new-key')")
+        sqlx::query("WITH moved AS (DELETE FROM documents WHERE exam=$1 AND slot IN ('new-paper','new-key') RETURNING exam,slot,pdf) INSERT INTO documents SELECT exam,substr(slot,5),pdf FROM moved ON CONFLICT(exam,slot) DO UPDATE SET pdf=excluded.pdf")
           .bind(&j.exam).execute(&mut *tx).await?;
     }
-    sqlx::query("DELETE FROM analysis_runs WHERE exam=?")
+    sqlx::query("DELETE FROM analysis_runs WHERE exam=$1")
         .bind(&j.exam)
         .execute(&mut *tx)
         .await?;
@@ -297,7 +297,7 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     figures::replace_assets(&mut tx, &j.exam, &assets).await?;
     set_questions(&mut tx, &j.exam, &qs).await?;
     sqlx::query(
-        "UPDATE exams SET state=?,version=version+1,error=? WHERE id=? AND state='analyzing'",
+        "UPDATE exams SET state=$1,version=version+1,error=$2 WHERE id=$3 AND state='analyzing'",
     )
     .bind(state)
     .bind(warning)
@@ -378,7 +378,7 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
             "答题卡识别不完整，请核对后重试或手工登分",
         )?;
         let score = objective(&qs, &answers)?;
-        sqlx::query("UPDATE attempts SET scan_warning=?,scan_record=?,answers=?,objective=?,version=version+1 WHERE id=? AND state='queued'").bind(warning).bind(record).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
+        sqlx::query("UPDATE attempts SET scan_warning=$1,scan_record=$2,answers=$3,objective=$4,version=version+1 WHERE id=$5 AND state='queued'").bind(warning).bind(record).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
     }
     let mut grading_warning = a.grading_warning;
     let marks = if let Some(marks) = a.proposed {
@@ -411,12 +411,14 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
         Marks::new()
     };
     subjective(&qs, &marks).map_err(|e| e.context("主观题评分"))?;
-    sqlx::query("UPDATE attempts SET proposed=?,grading_warning=? WHERE id=? AND state='queued'")
-        .bind(Data(&marks))
-        .bind(grading_warning)
-        .bind(&j.target)
-        .execute(&s.db)
-        .await?;
+    sqlx::query(
+        "UPDATE attempts SET proposed=$1,grading_warning=$2 WHERE id=$3 AND state='queued'",
+    )
+    .bind(Data(&marks))
+    .bind(grading_warning)
+    .bind(&j.target)
+    .execute(&s.db)
+    .await?;
     let calculation = if e.settings.scaled() {
         run.progress("calculate", "核对折算、分项合计和满分上限", 0, 1)
             .await?;
@@ -433,8 +435,8 @@ async fn grade(s: &App, j: &Job) -> Result<()> {
         None
     };
     let mut tx = write(s).await?;
-    sqlx::query("UPDATE attempts SET calculation=?,state='review',version=version+1,error=NULL WHERE id=? AND state='queued'").bind(calculation).bind(&j.target).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM grading_runs WHERE attempt=?")
+    sqlx::query("UPDATE attempts SET calculation=$1,state='review',version=version+1,error=NULL WHERE id=$2 AND state='queued'").bind(calculation).bind(&j.target).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM grading_runs WHERE attempt=$1")
         .bind(&j.target)
         .execute(&mut *tx)
         .await?;

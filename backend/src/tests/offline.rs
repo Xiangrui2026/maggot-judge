@@ -28,7 +28,7 @@ async fn full_paper_wins_over_saved_online_choices_on_submit_and_expiry() {
         assert_eq!(before["answers"], online);
         assert_eq!(before["paperAnswers"], true);
         if expired {
-            sqlx::query("UPDATE attempts SET deadline=? WHERE id=?")
+            sqlx::query("UPDATE attempts SET deadline=$1 WHERE id=$2")
                 .bind(now() - 1)
                 .bind(&id)
                 .execute(&t.s.db)
@@ -61,7 +61,7 @@ async fn full_paper_wins_over_saved_online_choices_on_submit_and_expiry() {
         );
         assert!(t.get(user, &p).await.get("scanRecord").is_none());
         // A missing response may not be registered as an ordinary confirmed zero.
-        sqlx::query("UPDATE attempts SET scan_warning='unread' WHERE id=?")
+        sqlx::query("UPDATE attempts SET scan_warning='unread' WHERE id=$1")
             .bind(&id)
             .execute(&t.s.db)
             .await

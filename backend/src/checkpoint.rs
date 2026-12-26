@@ -11,7 +11,7 @@ pub(crate) enum Target<'a> {
     Sheet(&'a str),
 }
 pub(crate) struct Checkpoint<'a> {
-    pub pool: &'a SqlitePool,
+    pub pool: &'a PgPool,
     pub job: i64,
     pub target: Target<'a>,
 }
@@ -27,11 +27,11 @@ pub(crate) trait Resumable: Sync {
         let (key, sql) = match c.target {
             Target::Paper(id) => (
                 id,
-                "UPDATE analysis_runs SET progress=?,updated=? WHERE exam=? AND job=?",
+                "UPDATE analysis_runs SET progress=$1,updated=$2 WHERE exam=$3 AND job=$4",
             ),
             Target::Sheet(id) => (
                 id,
-                "UPDATE grading_runs SET progress=?,updated=? WHERE attempt=? AND job=?",
+                "UPDATE grading_runs SET progress=$1,updated=$2 WHERE attempt=$3 AND job=$4",
             ),
         };
         let data = json!({"stage":stage,"detail":detail,"done":done,"total":total});
@@ -50,11 +50,11 @@ pub(crate) trait Resumable: Sync {
         let (key, sql) = match c.target {
             Target::Paper(id) => (
                 id,
-                "SELECT value FROM analysis_parts WHERE exam=? AND part=?",
+                "SELECT value FROM analysis_parts WHERE exam=$1 AND part=$2",
             ),
             Target::Sheet(id) => (
                 id,
-                "SELECT value FROM grading_parts WHERE attempt=? AND part=?",
+                "SELECT value FROM grading_parts WHERE attempt=$1 AND part=$2",
             ),
         };
         let value: Option<Data<Value>> = sqlx::query_scalar(sql)
@@ -70,11 +70,11 @@ pub(crate) trait Resumable: Sync {
         let (key, sql) = match c.target {
             Target::Paper(id) => (
                 id,
-                "INSERT OR REPLACE INTO analysis_parts(exam,part,value) VALUES(?,?,?)",
+                "INSERT INTO analysis_parts(exam,part,value) VALUES($1,$2,$3) ON CONFLICT(exam,part) DO UPDATE SET value=excluded.value",
             ),
             Target::Sheet(id) => (
                 id,
-                "INSERT OR REPLACE INTO grading_parts(attempt,part,value) VALUES(?,?,?)",
+                "INSERT INTO grading_parts(attempt,part,value) VALUES($1,$2,$3) ON CONFLICT(attempt,part) DO UPDATE SET value=excluded.value",
             ),
         };
         let mut tx = db::write_pool(c.pool).await?;
@@ -84,7 +84,7 @@ pub(crate) trait Resumable: Sync {
             .bind(Data(value))
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE jobs SET tries=0,due=0 WHERE seq=?")
+        sqlx::query("UPDATE jobs SET tries=0,due=0 WHERE seq=$1")
             .bind(c.job)
             .execute(&mut *tx)
             .await?;

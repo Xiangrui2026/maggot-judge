@@ -62,9 +62,9 @@ impl Run<'_> {
         if q.page.is_some() && (legacy || active().count() > 3) && pages.len() <= 3 {
             for p in pages {
                 let page: Option<Vec<u8>> =
-                    sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=? AND page=?")
+                    sqlx::query_scalar("SELECT jpeg FROM paper_pages WHERE exam=$1 AND page=$2")
                         .bind(self.exam)
-                        .bind(p)
+                        .bind(i64::from(p))
                         .fetch_optional(self.db)
                         .await?;
                 if let Some(img) = page {

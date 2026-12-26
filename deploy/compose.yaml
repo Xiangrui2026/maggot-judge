@@ -17,7 +17,6 @@ services:
     env_file: [service.env]
     volumes:
       - ./releases/${REVISION:?}/judge:/app/judge:ro
-      - ./data:/data
       - render:/shiku:ro
     healthcheck:
       test: ["CMD","curl","-fsS","--max-time","6","http://127.0.0.1:8090/api/health"]
@@ -27,6 +26,7 @@ services:
       start_interval: 2s
       retries: 3
     networks:
+      business:
       private:
         aliases: [judge-api]
       iam:
@@ -67,6 +67,9 @@ volumes:
     external: true
     name: shit-pool_render
 networks:
+  business:
+    external: true
+    name: maggot-app-db_judge
   private:
   iam:
     external: true

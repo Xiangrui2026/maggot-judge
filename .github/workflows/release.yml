@@ -10,6 +10,8 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:disposable-ci@127.0.0.1/postgres
     services:
       postgres:
         image: postgres:17
@@ -37,6 +39,8 @@ jobs:
           cargo +1.98.0 fmt --check
           cargo +1.98.0 clippy --locked --all-targets -- -D warnings
           cargo +1.98.0 test --locked
+          python3 -m pip install "psycopg[binary]>=3.2,<4"
+          python3 ../deploy/test_migration.py
           cargo +1.98.0 build --locked
       - working-directory: frontend
         run: |
@@ -90,8 +94,9 @@ jobs:
           export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
           git read-tree --empty
           echo "$GITHUB_SHA" > revision
+          echo postgres-v1 > storage
           sha256sum judge web.tar.gz > checksums
-          for f in judge web.tar.gz revision checksums; do
+          for f in judge web.tar.gz revision storage checksums; do
             git update-index --add --cacheinfo 100644,"$(git hash-object -w "$f")","$f"
           done
           parent=()

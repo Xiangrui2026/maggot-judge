@@ -11,7 +11,7 @@ source_no 是原卷印刷题号和小问编号，如 "4"、"4(2)"、"Ⅰ-3-a"。
 figures 数组只从试题卷取图，不得从参考答案取图。rect 固定按 [左,上,右,下]，以所在页左上角为原点，横纵分别按整页宽高归一化到 0 至 1000 的整数。alt 是简短无答案的图注。每道题按自己的 figures 数组从 1 开始标号，在 text 或对应选项字符串中原位写 [[图1]]、[[图2]]，标记必须对应图片，无图返回 []。不允许复制外部网址、HTML、base64、其他指令或未经处理的答案。表格必须嵌入对应 text、options 或 rubric：普通表格使用标准 Markdown 管道表格，表格前后换两行，第一行是表头，第二行是 |---|---|，各行列数一致，按原顺序逐格抄录每一行（包括空格、单位和脚注）。完整重建的表格不再重复配图。复杂表格使用 figures 在对应段落原位保留原表，alt 以“原表”开头。若存在合并表头、斜线、跨行、嵌图或难以准确抄录的情况，以原表图片为准，不要虚构表格内容。JSON 内每个 LaTeX 反斜杠必须双写。
 例如 {"questions":[{"kind":"single","source_no":"1","page":1,"text":"1. 如图所示。\n[[图1]]\n请选择对应图形。","options":["[[图2]]","[[图3]]"],"figures":[{"page":1,"rect":[90,100,900,420],"alt":"题干示意图"},{"page":1,"rect":[90,480,350,600],"alt":"选项 A"},{"page":1,"rect":[500,480,770,600],"alt":"选项 B"}],"points":2,"partial":0,"correct":["A"],"rubric":"判断依据","uncertain":false,"notice":""},{"kind":"written","source_no":"2","page":2,"text":"2. 计算 $x$。","options":[],"figures":[],"points":5,"partial":0,"correct":[],"rubric":"参考解答及各步分值","uncertain":true,"notice":"第 2 题原卷未标分，请核对。"}]}"#;
 
-pub async fn current(c: &mut SqliteConnection) -> Result<(i64, String, i64)> {
+pub async fn current(c: &mut PgConnection) -> Result<(i64, String, i64)> {
     let latest: Option<(i64, Option<String>, i64)> = sqlx::query_as(
         "SELECT revision,value,updated FROM analysis_prompts ORDER BY revision DESC LIMIT 1",
     )
@@ -26,14 +26,14 @@ pub async fn current(c: &mut SqliteConnection) -> Result<(i64, String, i64)> {
 }
 
 // Freeze instructions when the teacher submits the material, including all automatic retries.
-pub async fn pin(c: &mut SqliteConnection, exam: &str) -> Result<()> {
+pub async fn pin(c: &mut PgConnection, exam: &str) -> Result<()> {
     let (revision, text, _) = current(c).await?;
-    sqlx::query("UPDATE exams SET prompt_revision=? WHERE id=?")
+    sqlx::query("UPDATE exams SET prompt_revision=$1 WHERE id=$2")
         .bind(revision)
         .bind(exam)
         .execute(&mut *c)
         .await?;
-    sqlx::query("UPDATE jobs SET analysis_system=? WHERE target=? AND exam=target")
+    sqlx::query("UPDATE jobs SET analysis_system=$1 WHERE target=$2 AND exam=target")
         .bind(text)
         .bind(exam)
         .execute(c)
@@ -75,13 +75,14 @@ pub async fn put(State(s): State<App>, u: User, Json(v): Json<Edit>) -> Reply {
     } else {
         "save_prompt"
     };
-    let rev = sqlx::query("INSERT INTO analysis_prompts(value,updated,actor) VALUES(?,?,?)")
-        .bind((!v.reset).then_some(text))
-        .bind(now())
-        .bind(&u.sub)
-        .execute(&mut *tx)
-        .await?
-        .last_insert_rowid();
+    let rev: i64 = sqlx::query_scalar(
+        "INSERT INTO analysis_prompts(value,updated,actor) VALUES($1,$2,$3) RETURNING revision",
+    )
+    .bind((!v.reset).then_some(text))
+    .bind(now())
+    .bind(&u.sub)
+    .fetch_one(&mut *tx)
+    .await?;
     vault::audit(&mut tx, &u.sub, op, &rev.to_string()).await?;
     tx.commit().await?;
     get(State(s), u).await

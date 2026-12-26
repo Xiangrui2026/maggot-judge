@@ -18,7 +18,7 @@ pub async fn list(State(s): State<App>, Viewer(user): Viewer, Query(f): Query<Fi
     }
     let sub = user.as_ref().map(|u| u.sub.as_str()).unwrap_or_default();
     let scope = match view {
-        "manage" => "e.owner=?",
+        "manage" => "e.owner=$2",
         "history" => "a.id IS NOT NULL",
         "hall" => "e.state='published'",
         _ => return Err(Error::bad("未知的考试列表")),
@@ -27,7 +27,7 @@ pub async fn list(State(s): State<App>, Viewer(user): Viewer, Query(f): Query<Fi
  (SELECT COUNT(*) FROM attempts b WHERE b.exam=e.id) AS entries,
  (SELECT COUNT(*) FROM attempts b WHERE b.exam=e.id AND b.state IN ('review','failed')) AS pending,
  (SELECT COUNT(*) FROM questions q WHERE q.exam=e.id) AS total
- FROM exams e LEFT JOIN attempts a ON a.exam=e.id AND a.student=? WHERE {scope} ORDER BY e.created DESC");
+ FROM exams e LEFT JOIN attempts a ON a.exam=e.id AND a.student=$1 WHERE {scope} ORDER BY e.created DESC");
     let mut q = sqlx::query(&query).bind(sub);
     if view == "manage" {
         q = q.bind(sub)
@@ -79,7 +79,7 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     let e = exam(&mut c, &id).await?;
     e.manage(&u)?;
     let rows =
-        sqlx::query_as::<_, Attempt>("SELECT * FROM attempts WHERE exam=? ORDER BY started DESC")
+        sqlx::query_as::<_, Attempt>("SELECT * FROM attempts WHERE exam=$1 ORDER BY started DESC")
             .bind(&id)
             .fetch_all(&mut *c)
             .await?;
@@ -90,7 +90,7 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
         out["analysis"] = agent::status(&mut c, &id).await?;
     }
     out["pageCount"] = json!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_pages WHERE exam=?")
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM paper_pages WHERE exam=$1")
             .bind(&id)
             .fetch_one(&mut *c)
             .await?
@@ -140,7 +140,7 @@ pub async fn create(State(s): State<App>, u: User, form: Multipart) -> Reply {
     check(files.is_empty(), "存在多余文件")?;
     let id = id();
     let mut tx = write(&s).await?;
-    sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES(?,?,?,?,'analyzing',?,?,?)")
+    sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES($1,$2,$3,$4,'analyzing',$5,$6,$7)")
  .bind(&id).bind(u.sub).bind(u.name).bind(Data(input.settings)).bind(now()).bind(paper_src).bind(key_src).execute(&mut *tx).await?;
     put_pdf(&mut tx, &id, "paper", &paper).await?;
     put_pdf(&mut tx, &id, "key", &key).await?;
@@ -173,7 +173,7 @@ pub async fn save(
         v.settings.scoring == e.settings.scoring && v.settings.parse_note == e.settings.parse_note,
         "逐题评分说明或本卷解析提示有改动，请点击「按当前设置重新解析」让修改生效",
     )?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE exam=?")
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE exam=$1")
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
@@ -210,12 +210,12 @@ pub async fn save(
     }
     if v.publish {
         // Publishing a manually corrected exam retires any interrupted extraction.
-        sqlx::query("DELETE FROM analysis_runs WHERE exam=?")
+        sqlx::query("DELETE FROM analysis_runs WHERE exam=$1")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("UPDATE exams SET settings=?,state=?,version=version+1,error=NULL WHERE id=?")
+    sqlx::query("UPDATE exams SET settings=$1,state=$2,version=version+1,error=NULL WHERE id=$3")
         .bind(Data(v.settings))
         .bind(if v.publish { "published" } else { "draft" })
         .bind(&id)
@@ -232,7 +232,7 @@ pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
         matches!(e.state.as_str(), "draft" | "failed"),
         "只能删除未发布的草稿",
     )?;
-    sqlx::query("DELETE FROM exams WHERE id=?")
+    sqlx::query("DELETE FROM exams WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -271,7 +271,7 @@ pub async fn retry(
         matches!(e.state.as_str(), "failed" | "draft") && e.version == v.version,
         "请刷新并使用未发布的最新草稿",
     )?;
-    let keep: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=?)")
+    let keep: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=$1)")
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
@@ -279,15 +279,15 @@ pub async fn retry(
     // cannot erase a teacher's previous manual work or mismatch its figures.
     enqueue(&mut tx, &id, &id).await?;
     if keep {
-        sqlx::query("UPDATE jobs SET previous_draft=? WHERE target=?")
+        sqlx::query("UPDATE jobs SET previous_draft=$1 WHERE target=$2")
             .bind(Data(json!({"settings":e.settings,"paper":e.paper_source,"key":e.key_source,"prompt":e.prompt_revision})))
             .bind(&id).execute(&mut *tx).await?;
     } else if files.contains_key("paper") {
-        sqlx::query("DELETE FROM paper_pages WHERE exam=?")
+        sqlx::query("DELETE FROM paper_pages WHERE exam=$1")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM figures WHERE exam=?")
+        sqlx::query("DELETE FROM figures WHERE exam=$1")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
@@ -300,14 +300,14 @@ pub async fn retry(
         };
         put_pdf(&mut tx, &id, &slot, bytes).await?
     }
-    sqlx::query("UPDATE exams SET state='analyzing',settings=?,paper_source=?,key_source=?,error=NULL,version=version+1 WHERE id=?")
+    sqlx::query("UPDATE exams SET state='analyzing',settings=$1,paper_source=$2,key_source=$3,error=NULL,version=version+1 WHERE id=$4")
  .bind(Data(v.settings)).bind(if files.contains_key("paper"){"上传的 PDF"}else{&e.paper_source}).bind(if files.contains_key("key"){"上传的 PDF"}else{&e.key_source}).bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn bank(State(s): State<App>, u: User) -> Reply {
     u.require_teacher()?;
-    let rows=sqlx::query_as::<_,(String,String,i64,Data<Question>)>("SELECT e.id,json_extract(e.settings,'$.title'),q.number,q.item FROM questions q JOIN exams e ON q.exam=e.id WHERE e.owner=? AND json_extract(q.item,'$.kind')='written' ORDER BY e.created DESC,q.number").bind(&u.sub).fetch_all(&s.db).await?;
+    let rows=sqlx::query_as::<_,(String,String,i64,Data<Question>)>("SELECT e.id,e.settings->>'title',q.number,q.item FROM questions q JOIN exams e ON q.exam=e.id WHERE e.owner=$1 AND q.item->>'kind'='written' ORDER BY e.created DESC,q.number").bind(&u.sub).fetch_all(&s.db).await?;
     let mut linked = std::collections::HashMap::new();
     let mut items = vec![];
     for (id, title, n, q) in rows {
@@ -352,12 +352,12 @@ pub async fn duplicate(State(s): State<App>, u: User, Path(source): Path<String>
     settings.reports_early = false;
     let target = id();
     sqlx::query("INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source,prompt_revision)
-     VALUES(?,?,?,?,'draft',?,?,?,?)").bind(&target).bind(u.sub).bind(u.name).bind(Data(settings)).bind(now()).bind(&e.paper_source).bind(&e.key_source).bind(e.prompt_revision).execute(&mut *tx).await?;
+     VALUES($1,$2,$3,$4,'draft',$5,$6,$7,$8)").bind(&target).bind(u.sub).bind(u.name).bind(Data(settings)).bind(now()).bind(&e.paper_source).bind(&e.key_source).bind(e.prompt_revision).execute(&mut *tx).await?;
     for sql in [
-        "INSERT INTO documents SELECT ?,slot,pdf FROM documents WHERE exam=? AND slot IN ('paper','key')",
-        "INSERT INTO questions SELECT ?,number,item FROM questions WHERE exam=?",
-        "INSERT INTO paper_pages SELECT ?,page,jpeg FROM paper_pages WHERE exam=?",
-        "INSERT INTO figures SELECT ?,id,page,rect,jpeg,1 FROM figures WHERE exam=? AND linked=1",
+        "INSERT INTO documents SELECT $1,slot,pdf FROM documents WHERE exam=$2 AND slot IN ('paper','key')",
+        "INSERT INTO questions SELECT $1,number,item FROM questions WHERE exam=$2",
+        "INSERT INTO paper_pages SELECT $1,page,jpeg FROM paper_pages WHERE exam=$2",
+        "INSERT INTO figures SELECT $1,id,page,rect,jpeg,true FROM figures WHERE exam=$2 AND linked=true",
     ] {
         sqlx::query(sql)
             .bind(&target)
@@ -387,18 +387,18 @@ pub async fn realign(
     if e.version != v.version {
         return Err(Error::conflict("试卷已更新，请刷新后再试"));
     }
-    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=?) AND NOT EXISTS(SELECT 1 FROM attempts WHERE exam=?)")
+    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM questions WHERE exam=$1) AND NOT EXISTS(SELECT 1 FROM attempts WHERE exam=$2)")
         .bind(&eid).bind(&eid).fetch_one(&mut *tx).await?;
     check(
         e.state == "draft" && ready,
         "只能重新定位已保存、尚未发布的草稿配图",
     )?;
     enqueue(&mut tx, &eid, &eid).await?;
-    sqlx::query("UPDATE jobs SET figures_only=1 WHERE exam=? AND exam=target")
+    sqlx::query("UPDATE jobs SET figures_only=true WHERE exam=$1 AND exam=target")
         .bind(&eid)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE exams SET state='analyzing',version=version+1,error=NULL, prompt_revision=? WHERE id=?")
+    sqlx::query("UPDATE exams SET state='analyzing',version=version+1,error=NULL, prompt_revision=$1 WHERE id=$2")
        .bind(e.prompt_revision).bind(&eid).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"id":eid})))

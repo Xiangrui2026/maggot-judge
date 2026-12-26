@@ -6,13 +6,13 @@ Maggot Judge 是一个 Rust 和 Angular 分离部署的开源考试系统。教�
 
 ## 组成
 
-- **backend** 使用 Axum、SQLx 和 SQLite WAL 保存考试、题库、原卷、插图、答卷、任务与复核历史。每个实例运行一个串行阅卷队列和独立的计时收卷任务，重启后继续处理。
+- **backend** 使用 Axum、SQLx 和 PostgreSQL 17 保存考试、题库、原卷、插图、答卷、任务与复核历史。每个实例运行一个串行阅卷队列和独立的计时收卷任务，重启后继续处理。
 - **frontend** 使用 Angular 21、NG-ZORRO、Tiptap、KaTeX 和 PDF.js。成绩报告在浏览器内按个人可见内容排版，导出 A4 PDF。开发与生产都使用同源 `/api`。
 - **deploy** 包含 Caddy、Docker Compose、IAM 和石库的只读数据库接口、部署脚本及 systemd 单元。脚本面向现有 Maggot 主机，部署到其他环境前应调整网络、域名、卷、数据库角色和 OIDC 配置。
 
 ## 本地运行
 
-需要 Rust 1.98、Node.js 24 和 Poppler。确认 `pdfinfo`、`pdftoppm`、`pdftohtml` 与 `pdftotext` 都在 PATH 中。以下命令在仓库根目录的两个 PowerShell 窗口中分别执行。
+需要 Rust 1.98、Node.js 24、PostgreSQL 17 和 Poppler。请先为当前会话设置指向独立测试库的环境变量 `TEST_DATABASE_URL`。确认 `pdfinfo`、`pdftoppm`、`pdftohtml` 与 `pdftotext` 都在 PATH 中。以下命令在仓库根目录的两个 PowerShell 窗口中分别执行。
 
 ```powershell
 Set-Location backend
@@ -63,8 +63,14 @@ npm.cmd run e2e
 
 测试使用独立数据库、模拟身份和合成 PDF。真实模型验收可以在配置好模型的服务端运行 `/app/judge --ai-smoke`，会使用生成的样卷向已分配的服务发起计费请求，不读取学生答卷。
 
-[GitHub Actions](.github/workflows) 运行格式、数据库接口、Rust、Angular、浏览器和 Linux 发布构建检查。主分支通过后，工作流将二进制、静态资源、提交号和校验和发布到 `production` 分支。服务器定时拉取并校验制品，启动容器后检查 `/api/health`。服务器密码与模型密钥无需上传 GitHub。部署主机需要 Python 3 及 sqlite3 模块。发布前请备份数据库。脚本会记录成功版本的数据库迁移编号，只有前后编号一致且已确认上一版支持该编号时才自动回退。跨版本迁移后应先排查新程序或部署兼容修复，避免运行不兼容的旧程序。
+[GitHub Actions](.github/workflows) 运行格式、数据库接口、Rust、Angular、浏览器和 Linux 发布构建检查。主分支通过后，工作流将二进制、静态资源、提交号和校验和发布到 `production` 分支。服务器定时拉取并校验制品，启动容器后检查 `/api/health`。服务器密码与模型密钥无需上传 GitHub。部署只接受带有 PostgreSQL 兼容标记的制品。只有成功使用同一版表结构的服务端版本才可自动回退。
 
 ## 许可
 
 [MIT](LICENSE)
+
+## 业务数据库
+
+服务端使用 PostgreSQL 17，连接由受限环境文件中的 `JUDGE_DATABASE_URL` 提供。启动时核对库名、应用、表结构版本和迁移验证标记。请参阅[数据库部署、备份与恢复](deploy/postgres.md)。
+
+本地调试和自动化测试先设置 `TEST_DATABASE_URL`，使用独立 PostgreSQL 测试库和有权创建 schema 的测试账号。调试程序可通过 `TEST_SCHEMA` 指定以 `test_` 开头的隔离空间来跨重启复用数据。回归测试不使用生产凭据。

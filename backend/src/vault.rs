@@ -47,7 +47,7 @@ impl Vault {
             demo,
         })
     }
-    pub async fn open(db: &SqlitePool, dev: bool) -> anyhow::Result<Self> {
+    pub async fn open(db: &PgPool, dev: bool) -> anyhow::Result<Self> {
         let demo = dev && env::var("JUDGE_DEMO_AI").as_deref() == Ok("1");
         let bytes = match env::var("JUDGE_MASTER") {
             Ok(s) => STANDARD.decode(s)?,
@@ -56,7 +56,8 @@ impl Vault {
         };
         let vault = Self::new(&bytes, demo)?;
         // Optional one-time migration. The deployment removes this file after bootstrap.
-        if let Ok(secret) = env::var("AI_KEY")
+        if env::args().nth(1).as_deref() == Some("--import-config")
+            && let Ok(secret) = env::var("AI_KEY")
             && !secret.is_empty()
         {
             let mut tx = db.begin().await?;
@@ -69,14 +70,14 @@ impl Vault {
                 let blob = vault
                     .seal(&id, "deepseek", model, secret.trim())
                     .map_err(|_| anyhow::anyhow!("AI bootstrap failed"))?;
-                sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated) VALUES(?,'deepseek',?,?,?)")
+                sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated) VALUES($1,'deepseek',$2,$3,$4)")
                     .bind(&id)
                     .bind(model)
                     .bind(blob)
                     .bind(now())
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("UPDATE tasks SET profile=?")
+                sqlx::query("UPDATE tasks SET profile=$1")
                     .bind(&id)
                     .execute(&mut *tx)
                     .await?;
@@ -110,7 +111,7 @@ impl Vault {
             .map_err(|_| crypto())?;
         String::from_utf8(clear.to_vec()).map_err(|_| crypto())
     }
-    async fn model(&self, db: &SqlitePool, task: &str, profile: Option<&str>) -> Result<Vision> {
+    async fn model(&self, db: &PgPool, task: &str, profile: Option<&str>) -> Result<Vision> {
         type Profile = (
             String,
             String,
@@ -119,7 +120,7 @@ impl Vault {
             String,
             Option<Data<Thinking>>,
         );
-        let row:Option<Profile>=sqlx::query_as("SELECT id,provider,model,sealed,endpoint,thinking FROM profiles WHERE id=coalesce(?,(SELECT profile FROM tasks WHERE task=?))").bind(profile).bind(task).fetch_optional(db).await?;
+        let row:Option<Profile>=sqlx::query_as("SELECT id,provider,model,sealed,endpoint,thinking FROM profiles WHERE id=coalesce($1,(SELECT profile FROM tasks WHERE task=$2))").bind(profile).bind(task).fetch_optional(db).await?;
         let (id, provider, model, data, endpoint, thinking) =
             row.ok_or_else(|| Error::bad("该任务尚未配置模型，请联系管理员"))?;
         let secret = self.decrypt(&id, &context(&provider, &endpoint), &model, data)?;
@@ -131,14 +132,23 @@ impl Vault {
             effective(&provider, thinking),
         )
     }
+    pub async fn verify_storage(&self, db: &PgPool) -> Result<()> {
+        for id in sqlx::query_scalar::<_, String>("SELECT id FROM profiles")
+            .fetch_all(db)
+            .await?
+        {
+            self.model(db, "", Some(&id)).await?;
+        }
+        Ok(())
+    }
     /// An explicit smoke-test selection must never fall back to live task
     /// assignments or write new ones, even if no matching model exists.
-    pub async fn diagnostics(&self, db: &SqlitePool, args: &[String]) -> Result<[Vision; 4]> {
+    pub async fn diagnostics(&self, db: &PgPool, args: &[String]) -> Result<[Vision; 4]> {
         let selected = match args {
             [] => None,
             [provider, model] => {
                 let ids: Vec<String> =
-                    sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=?")
+                    sqlx::query_scalar("SELECT id FROM profiles WHERE provider=$1 AND model=$2")
                         .bind(provider)
                         .bind(model)
                         .fetch_all(db)
@@ -159,28 +169,28 @@ impl Vault {
             self.model(db, "calculate", id).await?,
         ])
     }
-    pub async fn analysis(&self, db: &SqlitePool) -> Result<Box<dyn ai::Analysis>> {
+    pub async fn analysis(&self, db: &PgPool) -> Result<Box<dyn ai::Analysis>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
         }
         Ok(Box::new(self.model(db, "analyze", None).await?))
     }
-    pub async fn recognition(&self, db: &SqlitePool) -> Result<Box<dyn ai::DocumentModel>> {
+    pub async fn recognition(&self, db: &PgPool) -> Result<Box<dyn ai::DocumentModel>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
         }
         Ok(Box::new(self.model(db, "read", None).await?))
     }
-    pub async fn calculator(&self, db: &SqlitePool) -> Result<Box<dyn ai::Calculator>> {
+    pub async fn calculator(&self, db: &PgPool) -> Result<Box<dyn ai::Calculator>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
         }
         Ok(Box::new(self.model(db, "calculate", None).await?))
     }
-    pub async fn grading(&self, db: &SqlitePool) -> Result<Box<dyn ai::DocumentModel>> {
+    pub async fn grading(&self, db: &PgPool) -> Result<Box<dyn ai::DocumentModel>> {
         #[cfg(any(debug_assertions, test))]
         if self.demo {
             return Ok(Box::new(ai::demo::Demo));
@@ -196,12 +206,12 @@ pub(crate) fn admin(u: &User) -> Result<()> {
     }
 }
 pub(crate) async fn audit(
-    c: &mut SqliteConnection,
+    c: &mut PgConnection,
     actor: &str,
     op: &str,
     target: &str,
 ) -> std::result::Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO model_audit(actor,at,operation,target) VALUES(?,?,?,?)")
+    sqlx::query("INSERT INTO model_audit(actor,at,operation,target) VALUES($1,$2,$3,$4)")
         .bind(actor)
         .bind(now())
         .bind(op)
@@ -268,13 +278,14 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
     validate_thinking(level)?;
     let _ = Vision::new(&v.provider, model.into(), secret.into(), &endpoint, level)?;
     let mut tx = db::write(&s).await?;
-    let old: Option<String> =
-        sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=? AND endpoint=?")
-            .bind(&v.provider)
-            .bind(model)
-            .bind(&endpoint)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let old: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM profiles WHERE provider=$1 AND model=$2 AND endpoint=$3",
+    )
+    .bind(&v.provider)
+    .bind(model)
+    .bind(&endpoint)
+    .fetch_optional(&mut *tx)
+    .await?;
     if v.replace
         .as_ref()
         .is_some_and(|id| Some(id) != old.as_ref())
@@ -288,7 +299,7 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
     let data = s
         .vault
         .seal(&id, &context(&v.provider, &endpoint), model, secret)?;
-    sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated,endpoint,thinking) VALUES(?,?,?,?,?,?,?)
+    sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated,endpoint,thinking) VALUES($1,$2,$3,$4,$5,$6,$7)
       ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,updated=excluded.updated,thinking=coalesce(excluded.thinking, profiles.thinking)")
       .bind(&id).bind(&v.provider).bind(model).bind(data).bind(now()).bind(&endpoint).bind(v.thinking.map(Data)).execute(&mut *tx).await?;
     audit(&mut tx, &u.sub, "save", &id).await?;
@@ -310,7 +321,7 @@ pub async fn adjust(
     validate_thinking(v.thinking)?;
     let mut tx = db::write(&s).await?;
     let updated = now();
-    let n = sqlx::query("UPDATE profiles SET thinking=?,updated=? WHERE id=?")
+    let n = sqlx::query("UPDATE profiles SET thinking=$1,updated=$2 WHERE id=$3")
         .bind(Data(v.thinking))
         .bind(updated)
         .bind(&id)
@@ -339,7 +350,7 @@ pub async fn assign(State(s): State<App>, u: User, Json(v): Json<Assign>) -> Rep
         ("grade", &v.grade),
         ("calculate", &v.calculate),
     ] {
-        let n=sqlx::query("UPDATE tasks SET profile=? WHERE task=? AND EXISTS (SELECT 1 FROM profiles WHERE id=?)").bind(key).bind(task).bind(key).execute(&mut *tx).await?.rows_affected();
+        let n=sqlx::query("UPDATE tasks SET profile=$1 WHERE task=$2 AND EXISTS (SELECT 1 FROM profiles WHERE id=$3)").bind(key).bind(task).bind(key).execute(&mut *tx).await?.rows_affected();
         check(n == 1, "请选择有效模型")?;
     }
     audit(&mut tx, &u.sub, "assign", &json!(v).to_string()).await?;
@@ -349,7 +360,7 @@ pub async fn assign(State(s): State<App>, u: User, Json(v): Json<Assign>) -> Rep
 pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
     admin(&u)?;
     let mut tx = db::write(&s).await?;
-    let n = sqlx::query("DELETE FROM profiles WHERE id=?")
+    let n = sqlx::query("DELETE FROM profiles WHERE id=$1")
         .bind(&id)
         .execute(&mut *tx)
         .await?
@@ -378,42 +389,21 @@ pub async fn probe(
 
 #[cfg(test)]
 #[tokio::test]
-async fn upgrades_keep_existing_credentials_assignments_and_student_records() {
-    use sqlx::sqlite::SqlitePoolOptions;
-    let db = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    for sql in [
-        include_str!("../migrations/0001_judge.sql"),
-        include_str!("../migrations/0002_models.sql"),
-        include_str!("../migrations/0003_calculations.sql"),
-    ] {
-        sqlx::raw_sql(sql).execute(&db).await.unwrap();
-    }
+async fn postgres_keeps_existing_credentials_assignments_and_student_records() {
+    let db = pg::open(true).await.unwrap();
     let vault = Vault::new(&rand::random::<[u8; 32]>(), false).unwrap();
     let secret = id();
     let cipher = vault
         .seal("model-1", "deepseek", "deepseek-flash", &secret)
         .unwrap();
-    sqlx::query("INSERT INTO profiles VALUES('model-1','deepseek','deepseek-flash',?,1234)")
+    sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated) VALUES('model-1','deepseek','deepseek-flash',$1,1234)")
         .bind(cipher)
         .execute(&db)
         .await
         .unwrap();
     sqlx::raw_sql("UPDATE tasks SET profile='model-1';
         INSERT INTO exams(id,owner,author,settings,state,created,paper_source,key_source) VALUES('q','t','Teacher','{}','published',1,'pdf','pdf');
-        INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,score) VALUES('r','q','s','Student',0,'graded',1,2,8750);").execute(&db).await.unwrap();
-    for sql in [
-        include_str!("../migrations/0004_illustrations.sql"),
-        include_str!("../migrations/0005_endpoints.sql"),
-        include_str!("../migrations/0010_thinking.sql"),
-    ] {
-        let mut tx = db.begin().await.unwrap();
-        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
-    }
+        INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,score) VALUES('r','q','s','Student',false,'graded',1,2,8750);").execute(&db).await.unwrap();
     for task in ["analyze", "grade", "read", "calculate"] {
         vault.model(&db, task, None).await.unwrap();
     }
@@ -439,7 +429,7 @@ async fn upgrades_keep_existing_credentials_assignments_and_student_records() {
         8750
     );
     assert!(
-        sqlx::query("PRAGMA foreign_key_check")
+        sqlx::query("SELECT * FROM tasks t LEFT JOIN profiles p ON p.id=t.profile WHERE t.profile IS NOT NULL AND p.id IS NULL")
             .fetch_all(&db)
             .await
             .unwrap()

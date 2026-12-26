@@ -1,30 +1,12 @@
 use super::*;
 use domain::{Answers, Marks, Question, Questions, Settings, units};
-use sqlx::{
-    FromRow, Sqlite, Transaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    types::Json as Data,
-};
+use sqlx::{FromRow, Postgres, Transaction, types::Json as Data};
 
-pub async fn open(file: &str) -> anyhow::Result<SqlitePool> {
-    let options = SqliteConnectOptions::new()
-        .filename(file)
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(10));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(6)
-        .connect_with(options)
-        .await?;
-    sqlx::migrate!().run(&pool).await?;
-    Ok(pool)
-}
-pub async fn write(s: &App) -> Result<Transaction<'static, Sqlite>> {
+pub async fn write(s: &App) -> Result<Transaction<'static, Postgres>> {
     write_pool(&s.db).await
 }
-pub async fn write_pool(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
-    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
+pub async fn write_pool(pool: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    Ok(pg::write(pool).await?)
 }
 #[derive(FromRow)]
 pub struct Exam {
@@ -120,30 +102,30 @@ impl Attempt {
         v
     }
 }
-pub async fn exam(c: &mut SqliteConnection, id: &str) -> Result<Exam> {
-    Ok(sqlx::query_as("SELECT * FROM exams WHERE id=?")
+pub async fn exam(c: &mut PgConnection, id: &str) -> Result<Exam> {
+    Ok(sqlx::query_as("SELECT * FROM exams WHERE id=$1")
         .bind(id)
         .fetch_one(c)
         .await?)
 }
-pub async fn attempt(c: &mut SqliteConnection, id: &str) -> Result<Attempt> {
-    Ok(sqlx::query_as("SELECT * FROM attempts WHERE id=?")
+pub async fn attempt(c: &mut PgConnection, id: &str) -> Result<Attempt> {
+    Ok(sqlx::query_as("SELECT * FROM attempts WHERE id=$1")
         .bind(id)
         .fetch_one(c)
         .await?)
 }
-pub async fn mine(c: &mut SqliteConnection, exam: &str, student: &str) -> Result<Option<Attempt>> {
+pub async fn mine(c: &mut PgConnection, exam: &str, student: &str) -> Result<Option<Attempt>> {
     Ok(
-        sqlx::query_as("SELECT * FROM attempts WHERE exam=? AND student=?")
+        sqlx::query_as("SELECT * FROM attempts WHERE exam=$1 AND student=$2")
             .bind(exam)
             .bind(student)
             .fetch_optional(c)
             .await?,
     )
 }
-pub async fn questions(c: &mut SqliteConnection, exam: &str) -> Result<Questions> {
+pub async fn questions(c: &mut PgConnection, exam: &str) -> Result<Questions> {
     Ok(sqlx::query_scalar::<_, Data<Question>>(
-        "SELECT item FROM questions WHERE exam=? ORDER BY number",
+        "SELECT item FROM questions WHERE exam=$1 ORDER BY number",
     )
     .bind(exam)
     .fetch_all(c)
@@ -152,13 +134,13 @@ pub async fn questions(c: &mut SqliteConnection, exam: &str) -> Result<Questions
     .map(|q| q.0)
     .collect())
 }
-pub async fn set_questions(c: &mut SqliteConnection, exam: &str, qs: &[Question]) -> Result<()> {
-    sqlx::query("DELETE FROM questions WHERE exam=?")
+pub async fn set_questions(c: &mut PgConnection, exam: &str, qs: &[Question]) -> Result<()> {
+    sqlx::query("DELETE FROM questions WHERE exam=$1")
         .bind(exam)
         .execute(&mut *c)
         .await?;
     for (i, q) in qs.iter().enumerate() {
-        sqlx::query("INSERT INTO questions VALUES(?,?,?)")
+        sqlx::query("INSERT INTO questions VALUES($1,$2,$3)")
             .bind(exam)
             .bind(i as i64 + 1)
             .bind(Data(q))
@@ -167,8 +149,8 @@ pub async fn set_questions(c: &mut SqliteConnection, exam: &str, qs: &[Question]
     }
     Ok(())
 }
-pub async fn enqueue(c: &mut SqliteConnection, exam: &str, target: &str) -> Result<()> {
-    sqlx::query("INSERT INTO jobs(exam,target) VALUES(?,?)")
+pub async fn enqueue(c: &mut PgConnection, exam: &str, target: &str) -> Result<()> {
+    sqlx::query("INSERT INTO jobs(exam,target) VALUES($1,$2)")
         .bind(exam)
         .bind(target)
         .execute(&mut *c)
@@ -178,9 +160,9 @@ pub async fn enqueue(c: &mut SqliteConnection, exam: &str, target: &str) -> Resu
     }
     Ok(())
 }
-pub async fn put_pdf(c: &mut SqliteConnection, exam: &str, slot: &str, pdf: &[u8]) -> Result<()> {
+pub async fn put_pdf(c: &mut PgConnection, exam: &str, slot: &str, pdf: &[u8]) -> Result<()> {
     sqlx::query(
-        "INSERT INTO documents VALUES(?,?,?) ON CONFLICT(exam,slot) DO UPDATE SET pdf=excluded.pdf",
+        "INSERT INTO documents VALUES($1,$2,$3) ON CONFLICT(exam,slot) DO UPDATE SET pdf=excluded.pdf",
     )
     .bind(exam)
     .bind(slot)
@@ -189,9 +171,9 @@ pub async fn put_pdf(c: &mut SqliteConnection, exam: &str, slot: &str, pdf: &[u8
     .await?;
     Ok(())
 }
-pub async fn pdf(c: &mut SqliteConnection, exam: &str, slot: &str) -> Result<Vec<u8>> {
+pub async fn pdf(c: &mut PgConnection, exam: &str, slot: &str) -> Result<Vec<u8>> {
     Ok(
-        sqlx::query_scalar("SELECT pdf FROM documents WHERE exam=? AND slot=?")
+        sqlx::query_scalar("SELECT pdf FROM documents WHERE exam=$1 AND slot=$2")
             .bind(exam)
             .bind(slot)
             .fetch_one(c)

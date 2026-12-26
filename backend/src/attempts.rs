@@ -17,7 +17,7 @@ pub async fn start(State(s): State<App>, u: User, Path(eid): Path<String>) -> Re
     check(e.available(t), "当前不在考试开放时间内")?;
     let deadline = e.settings.closes.min(t + e.settings.minutes * 60);
     let aid = id();
-    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES(?,?,?,?,0,'running',?,?)")
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline) VALUES($1,$2,$3,$4,false,'running',$5,$6)")
  .bind(&aid).bind(eid).bind(u.sub).bind(u.name).bind(t).bind(deadline).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"id":aid})))
@@ -86,7 +86,7 @@ pub async fn action(
     if matches!(v.action, Action::Resume) {
         let paused = a.paused_at.ok_or_else(|| Error::bad("当前没有暂停"))?;
         let end = resumed_deadline(a.deadline, paused, t, e.settings.closes);
-        sqlx::query("UPDATE attempts SET state='running',deadline=?,paused_at=NULL,version=version+1 WHERE id=?")
+        sqlx::query("UPDATE attempts SET state='running',deadline=$1,paused_at=NULL,version=version+1 WHERE id=$2")
   .bind(end).bind(&aid).execute(&mut *tx).await?;
     } else {
         check(a.state == "running", "请先继续考试")?;
@@ -109,7 +109,7 @@ pub async fn action(
             Action::Pause | Action::Save => {
                 let pause = matches!(v.action, Action::Pause);
                 check(!pause || e.settings.pause, "本场考试禁止暂停")?;
-                sqlx::query("UPDATE attempts SET answers=?,state=?,paused_at=?,paper_answers=?,version=version+1 WHERE id=?")
+                sqlx::query("UPDATE attempts SET answers=$1,state=$2,paused_at=$3,paper_answers=$4,version=version+1 WHERE id=$5")
     .bind(Data(v.answers)).bind(if pause{"paused"}else{"running"}).bind(pause.then_some(t)).bind(paper).bind(&aid).execute(&mut *tx).await?;
             }
             Action::Resume => unreachable!(),
@@ -120,7 +120,7 @@ pub async fn action(
     Ok(Json(updated.summary()))
 }
 async fn finish(
-    c: &mut SqliteConnection,
+    c: &mut PgConnection,
     a: &Attempt,
     qs: &[Question],
     answers: &Answers,
@@ -146,7 +146,7 @@ async fn finish(
     } else {
         "review"
     };
-    sqlx::query("UPDATE attempts SET answers=?,state=?,objective=?,submitted=?,score=?,version=version+1 WHERE id=?")
+    sqlx::query("UPDATE attempts SET answers=$1,state=$2,objective=$3,submitted=$4,score=$5,version=version+1 WHERE id=$6")
  .bind(Data(record)).bind(state).bind(points).bind(t).bind(if state=="graded"{points}else{None}).bind(&a.id).execute(&mut *c).await?;
     if state == "queued" {
         enqueue(c, &a.exam, &a.id).await?
@@ -155,7 +155,7 @@ async fn finish(
 }
 
 pub async fn expire(s: &App) -> Result<()> {
-    let ids:Vec<String>=sqlx::query_scalar("SELECT a.id FROM attempts a JOIN exams e ON e.id=a.exam WHERE (a.state='running' AND a.deadline<=?) OR (a.state='paused' AND json_extract(e.settings,'$.closes')<=?) LIMIT 100").bind(now()).bind(now()).fetch_all(&s.db).await?;
+    let ids:Vec<String>=sqlx::query_scalar("SELECT a.id FROM attempts a JOIN exams e ON e.id=a.exam WHERE (a.state='running' AND a.deadline<=$1) OR (a.state='paused' AND (e.settings->>'closes')::bigint<=$2) LIMIT 100").bind(now()).bind(now()).fetch_all(&s.db).await?;
     for id in ids {
         let mut tx = write(s).await?;
         let a = attempt(&mut tx, &id).await?;
@@ -228,11 +228,13 @@ pub async fn sheet(
         "请选择与本场考试对应的答卷类型",
     )?;
     put_pdf(&mut tx, &a.exam, &aid, &data).await?;
-    sqlx::query("UPDATE attempts SET has_sheet=1,paper_answers=?,version=version+1 WHERE id=?")
-        .bind(v.paper_answers)
-        .bind(&aid)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE attempts SET has_sheet=true,paper_answers=$1,version=version+1 WHERE id=$2",
+    )
+    .bind(v.paper_answers)
+    .bind(&aid)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         json!({"version":a.version+1,"paperAnswers":v.paper_answers}),
@@ -264,7 +266,7 @@ pub async fn import(
     }
     let aid = id();
     let t = now();
-    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,submitted,has_sheet) VALUES(?,?,?,?,1,'queued',?,?,?,1)")
+    sqlx::query("INSERT INTO attempts(id,exam,student,name,imported,state,started,deadline,submitted,has_sheet) VALUES($1,$2,$3,$4,true,'queued',$5,$6,$7,true)")
  .bind(&aid).bind(&eid).bind(person.sub).bind(person.name).bind(t).bind(t).bind(t).execute(&mut *tx).await?;
     put_pdf(&mut tx, &eid, &aid, &data).await?;
     enqueue(&mut tx, &eid, &aid).await?;
@@ -286,7 +288,7 @@ pub async fn inspect(State(s): State<App>, u: User, Path(aid): Path<String>) -> 
     out["reviewed"] = json!(a.reviewed);
     out["calculation"] = json!(a.calculation);
     out["rules"] = json!(e.settings.rules);
-    let history=sqlx::query_as::<_,(i64,i64,Data<Marks>,Data<Answers>,Option<Data<Calculation>>)>("SELECT saved,score,marks,answers,calculation FROM reviews WHERE attempt=? ORDER BY id DESC LIMIT 30").bind(&aid).fetch_all(&mut *tx).await?;
+    let history=sqlx::query_as::<_,(i64,i64,Data<Marks>,Data<Answers>,Option<Data<Calculation>>)>("SELECT saved,score,marks,answers,calculation FROM reviews WHERE attempt=$1 ORDER BY id DESC LIMIT 30").bind(&aid).fetch_all(&mut *tx).await?;
     out["history"]=history.into_iter().map(|(time,n,marks,answers,calc)|json!({"time":time,"score":units(n),"marks":marks,"answers":answers,"calculation":calc})).collect();
     Ok(Json(out))
 }
@@ -350,7 +352,7 @@ pub async fn calculate(
         let token = id();
         let mut tx = write(&s).await?;
         attempt(&mut tx, &aid).await?.check_version(v.version)?;
-        sqlx::query("INSERT OR REPLACE INTO calculations VALUES(?,?,?,?,?)")
+        sqlx::query("INSERT INTO calculations VALUES($1,$2,$3,$4,$5) ON CONFLICT(attempt) DO UPDATE SET revision=excluded.revision,input_hash=excluded.input_hash,token=excluded.token,result=excluded.result")
             .bind(&aid)
             .bind(v.version)
             .bind(fingerprint(&v))
@@ -391,7 +393,7 @@ pub async fn review(
     }
     let (points, written, _) = breakdown(&qs, &v.answers, &v.marks)?;
     let calculation = if e.settings.scaled() {
-        let calc:Data<Calculation>=sqlx::query_scalar("SELECT result FROM calculations WHERE attempt=? AND revision=? AND input_hash=? AND token=?").bind(&aid).bind(v.version).bind(fingerprint(&v)).bind(&v.token).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("评分已更改，请重新核算后确认"))?;
+        let calc:Data<Calculation>=sqlx::query_scalar("SELECT result FROM calculations WHERE attempt=$1 AND revision=$2 AND input_hash=$3 AND token=$4").bind(&aid).bind(v.version).bind(fingerprint(&v)).bind(&v.token).fetch_optional(&mut *tx).await?.ok_or_else(||Error::conflict("评分已更改，请重新核算后确认"))?;
         calc.validate(&e.settings)?;
         Some(calc)
     } else {
@@ -401,7 +403,7 @@ pub async fn review(
         .as_ref()
         .map_or(points + written, |c| cents(c.score));
     sqlx::query(
-        "INSERT INTO reviews(attempt,teacher,saved,answers,marks,score,calculation) VALUES(?,?,?,?,?,?,?)",
+        "INSERT INTO reviews(attempt,teacher,saved,answers,marks,score,calculation) VALUES($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(&aid)
     .bind(u.sub)
@@ -412,11 +414,11 @@ pub async fn review(
     .bind(&calculation)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM grading_runs WHERE attempt=?")
+    sqlx::query("DELETE FROM grading_runs WHERE attempt=$1")
         .bind(&aid)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE attempts SET state='graded',score=?,objective=?,answers=?,reviewed=?,calculation=?,version=version+1,error=NULL WHERE id=?")
+    sqlx::query("UPDATE attempts SET state='graded',score=$1,objective=$2,answers=$3,reviewed=$4,calculation=$5,version=version+1,error=NULL WHERE id=$6")
  .bind(total).bind(points).bind(Data(v.answers)).bind(Data(v.marks)).bind(calculation).bind(&aid).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"score":units(total)})))
@@ -426,7 +428,7 @@ pub async fn retry(State(s): State<App>, u: User, Path(aid): Path<String>) -> Re
     let a = attempt(&mut tx, &aid).await?;
     exam(&mut tx, &a.exam).await?.manage(&u)?;
     check(a.state == "failed", "只能重试失败的任务")?;
-    sqlx::query("UPDATE attempts SET state='queued',error=NULL,version=version+1 WHERE id=?")
+    sqlx::query("UPDATE attempts SET state='queued',error=NULL,version=version+1 WHERE id=$1")
         .bind(&aid)
         .execute(&mut *tx)
         .await?;
@@ -446,7 +448,7 @@ pub async fn results(State(s): State<App>, u: User, Path(eid): Path<String>) -> 
     out["max"] = json!(e.settings.max(&qs));
     if let Some(score) = a.score {
         let rank: i64 = sqlx::query_scalar(
-            "SELECT 1+COUNT(*) FROM attempts WHERE exam=? AND state='graded' AND score>?",
+            "SELECT 1+COUNT(*) FROM attempts WHERE exam=$1 AND state='graded' AND score>$2",
         )
         .bind(&eid)
         .bind(score)
@@ -463,7 +465,7 @@ pub async fn results(State(s): State<App>, u: User, Path(eid): Path<String>) -> 
             out["calculation"] = json!(a.calculation);
         }
         if e.settings.leaderboard {
-            let board=sqlx::query_as::<_,(i64,i64,bool)>("SELECT score,rank() OVER (ORDER BY score DESC),student=? FROM attempts WHERE exam=? AND state='graded' ORDER BY score DESC,id").bind(&u.sub).bind(&eid).fetch_all(&mut *c).await?;
+            let board=sqlx::query_as::<_,(i64,i64,bool)>("SELECT score,rank() OVER (ORDER BY score DESC),student=$1 FROM attempts WHERE exam=$2 AND state='graded' ORDER BY score DESC,id").bind(&u.sub).bind(&eid).fetch_all(&mut *c).await?;
             out["board"] = board
                 .into_iter()
                 .map(|(n, rank, me)| json!({"score":units(n),"rank":rank,"me":me}))

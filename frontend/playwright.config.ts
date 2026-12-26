@@ -23,7 +23,7 @@ export default defineConfig({
       env: {
         JUDGE_DEV: '1',
         JUDGE_DEMO_AI: '1',
-        JUDGE_DB: 'e2e-' + Date.now() + '.sqlite',
+        TEST_SCHEMA: 'test_judge_' + Date.now(),
         JUDGE_ORIGIN: 'http://127.0.0.1:4271',
       },
     },

@@ -11,23 +11,23 @@ use sqlx::types::Json as Data;
 use std::collections::{HashSet, VecDeque};
 
 pub struct Run<'a> {
-    pool: &'a SqlitePool,
+    pool: &'a PgPool,
     queue: Option<&'a App>,
     exam: &'a str,
     job: i64,
 }
-pub async fn status(c: &mut SqliteConnection, eid: &str) -> Result<Value> {
+pub async fn status(c: &mut PgConnection, eid: &str) -> Result<Value> {
     let progress:Option<Data<Value>>=sqlx::query_scalar(
-        "SELECT json_set(r.progress,'$.started',r.started,'$.updated',r.updated,'$.tries',coalesce(j.tries,0),
-         '$.due',coalesce(j.due,0),'$.pulse',json(j.pulse),'$.saved',(SELECT count(*) FROM analysis_parts WHERE exam=r.exam AND part NOT LIKE 'split-%'))
+        "SELECT r.progress::jsonb || jsonb_build_object('started',r.started,'updated',r.updated,'tries',coalesce(j.tries,0),
+         'due',coalesce(j.due,0),'pulse',j.pulse,'saved',(SELECT count(*) FROM analysis_parts WHERE exam=r.exam AND part NOT LIKE 'split-%'))
          FROM analysis_runs r LEFT JOIN jobs j ON j.seq=r.job
-         WHERE r.exam=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE target=r.exam AND seq<>r.job)")
+         WHERE r.exam=$1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE target=r.exam AND seq<>r.job)")
         .bind(eid).fetch_optional(&mut *c).await?;
     if let Some(p) = progress {
         return Ok(p.0);
     }
     let queue:Option<(i64,i64,i64)>=sqlx::query_as(
-        "SELECT tries,due,(SELECT count(*) FROM jobs WHERE seq<j.seq AND due<=?) FROM jobs j WHERE target=? AND target=exam")
+        "SELECT tries,due,(SELECT count(*) FROM jobs WHERE seq<j.seq AND due<=$1) FROM jobs j WHERE target=$2 AND target=exam")
         .bind(now()).bind(eid).fetch_optional(c).await?;
     Ok(queue
         .map(|(tries, due, ahead)| json!({"stage":"queued","tries":tries,"due":due,"ahead":ahead}))
@@ -225,13 +225,13 @@ impl<'a> Run<'a> {
             hash.update(part);
         }
         let digest = format!("{:x}", hash.finalize());
-        sqlx::query("DELETE FROM analysis_runs WHERE exam=? AND fingerprint<>?")
+        sqlx::query("DELETE FROM analysis_runs WHERE exam=$1 AND fingerprint<>$2")
             .bind(&e.id)
             .bind(&digest)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress) VALUES(?,?,?,?,?,'{}')
-         ON CONFLICT(exam) DO UPDATE SET started=CASE WHEN job<>excluded.job THEN excluded.started ELSE started END,job=excluded.job,updated=excluded.updated")
+        sqlx::query("INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress) VALUES($1,$2,$3,$4,$5,'{}')
+         ON CONFLICT(exam) DO UPDATE SET started=CASE WHEN analysis_runs.job<>excluded.job THEN excluded.started ELSE analysis_runs.started END,job=excluded.job,updated=excluded.updated")
           .bind(&e.id).bind(digest).bind(seq).bind(now()).bind(now()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(Self {
@@ -242,8 +242,8 @@ impl<'a> Run<'a> {
         })
     }
     /// Isolated diagnostics must never dispatch the live marking queue.
-    pub async fn isolated(pool: &'a SqlitePool, exam: &'a str) -> Result<Self> {
-        sqlx::query("INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress) VALUES(?,'synthetic',0,0,0,'{}')").bind(exam).execute(pool).await?;
+    pub async fn isolated(pool: &'a PgPool, exam: &'a str) -> Result<Self> {
+        sqlx::query("INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress) VALUES($1,'synthetic',0,0,0,'{}')").bind(exam).execute(pool).await?;
         Ok(Self {
             pool,
             queue: None,

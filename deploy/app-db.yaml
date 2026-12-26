@@ -1,0 +1,46 @@
+# Install once under /opt/maggot-app-db. Only the PostgreSQL service joins all three networks.
+name: maggot-app-db
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    mem_limit: 192m
+    memswap_limit: 288m
+    cpus: 0.65
+    pids_limit: 80
+    shm_size: 64m
+    environment:
+      POSTGRES_USER: appdb_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+      POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8
+    secrets:
+      - pg_password
+    command: ["postgres", "-c", "shared_buffers=24MB", "-c", "work_mem=1MB", "-c", "maintenance_work_mem=12MB", "-c", "autovacuum_work_mem=8MB", "-c", "max_connections=30", "-c", "max_parallel_workers_per_gather=0", "-c", "max_wal_size=256MB", "-c", "min_wal_size=64MB", "-c", "log_min_error_statement=panic", "-c", "log_parameter_max_length_on_error=0"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -h 127.0.0.1 -U appdb_admin -d postgres"]
+      interval: 20s
+      timeout: 5s
+      start_interval: 2s
+      start_period: 12s
+      retries: 5
+    networks:
+      judge:
+        aliases: [app-db]
+      collect:
+        aliases: [app-db]
+      os:
+        aliases: [app-db]
+secrets:
+  pg_password:
+    file: ./pg_password
+volumes:
+  pgdata:
+networks:
+  judge:
+    internal: true
+  collect:
+    internal: true
+  os:
+    internal: true

@@ -27,7 +27,6 @@ SHIKU_DB=postgres://judge_read:$other@shit-pool-db-1/shit_pool?sslmode=disable
 OIDC_SECRET=$(openssl rand -hex 32)
 JUDGE_MASTER=$(openssl rand -base64 32)
 JUDGE_ORIGIN=https://judge.shitpool.click
-JUDGE_DB=/data/judge.sqlite
 EOF
  mv service.env.new service.env
 fi
@@ -73,5 +72,4 @@ SQL
  touch initialized
  echo 'IAM teacher attribute and service permissions ready.'
 fi
-install -d -m 0700 -o 10001 -g 10001 data
 bash oidc.sh
