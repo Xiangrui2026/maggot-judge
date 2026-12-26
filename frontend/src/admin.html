@@ -28,10 +28,10 @@
         <tr>
           <th>服务商</th>
           <th>模型名称</th>
-          <th>思考强度</th>
-          <th>密钥</th>
-          <th>最近更新</th>
-          <th>操作</th>
+          <th nzWidth="150px">思考强度</th>
+          <th nzWidth="110px">密钥</th>
+          <th nzWidth="174px">最近更新</th>
+          <th nzWidth="238px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -60,7 +60,7 @@
             <td><span class="badge" data-status="已发布">已配置</span></td>
             <td>{{ stamp(m.updated, true) }}</td>
             <td>
-              <div class="row">
+              <div class="row model-actions">
                 <button class="textbtn" [disabled]="!!testing || !!adjusting" (click)="probe(m)">
                   {{ testing === m.id ? '测试中…' : '测试连接' }}
                 </button>
@@ -81,8 +81,7 @@
     </nz-table>
     @if (testing) {
       <div class="row wrap" role="status">
-        <progress class="thinking-meter" aria-label="测试连接中"></progress
-        >等待模型回复，开启思考后可能需要更长时间…
+        <progress class="thinking-meter" aria-label="测试连接中"></progress>{{ phase }}
       </div>
     }
   </section>

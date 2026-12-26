@@ -8,6 +8,7 @@ import { NzModalModule } from 'ng-zorro-antd/modal';
 import { NzPopconfirmModule } from 'ng-zorro-antd/popconfirm';
 import { NzAlertModule } from 'ng-zorro-antd/alert';
 import { NzResultModule } from 'ng-zorro-antd/result';
+import { describePulse } from './stream';
 import { Api, Icon, stamp } from './ui';
 type Thinking = 'default' | 'off' | 'low' | 'medium' | 'high';
 type Provider = 'deepseek' | 'openai' | 'anthropic' | 'compatible';
@@ -56,6 +57,11 @@ export class Admin {
   busy = false;
   active = '';
   testing = '';
+  phase = '';
+  private testRequest?: AbortController;
+  ngOnDestroy() {
+    this.testRequest?.abort();
+  }
   adjusting = '';
   thinking: Thinking = 'off';
   levels: { value: Thinking; label: string }[] = [
@@ -206,10 +212,21 @@ export class Admin {
     }
   }
   async probe(m: Model) {
+    if (this.testing) return;
     this.testing = m.id;
+    this.phase = '等待模型回复，开启思考后可能需要更长时间…';
+    this.testRequest = new AbortController();
     try {
-      const result = await this.api.post<{ streamed: boolean; thinkingFallback: boolean }>(
-        '/admin/models/' + m.id + '/test'
+      const result = await this.api.request<{ streamed: boolean; thinkingFallback: boolean }>(
+        '/admin/models/' + m.id + '/test',
+        'POST',
+        {},
+        {
+          signal: this.testRequest.signal,
+          onPulse: (p) => {
+            this.phase = describePulse(p) + (p.bytes ? ' · ' + p.bytes + ' 字节' : '');
+          },
+        }
       );
       this.api.note(
         result.thinkingFallback
@@ -219,8 +236,9 @@ export class Admin {
             : '模型连接成功，但接口仅返回了普通 JSON，请检查流式设置'
       );
     } catch (e) {
-      this.api.fail(e);
+      if (!this.testRequest.signal.aborted) this.api.fail(e);
     } finally {
+      this.testRequest = undefined;
       this.testing = '';
     }
   }

@@ -359,12 +359,21 @@ pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
-pub async fn probe(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
+pub async fn probe(
+    State(s): State<App>,
+    u: User,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response> {
     admin(&u)?;
-    let (streamed, defaulted) = s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
-    Ok(Json(
-        json!({"ok":true, "streamed":streamed, "thinkingFallback":defaulted}),
-    ))
+    let model = s.vault.model(&s.db, "", Some(&id)).await?;
+    progress::preview(&headers, async move {
+        let (streamed, defaulted) = model.probe().await?;
+        Ok(Json(
+            json!({"ok":true,"streamed":streamed,"thinkingFallback":defaulted}),
+        ))
+    })
+    .await
 }
 
 #[cfg(test)]

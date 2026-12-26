@@ -484,7 +484,10 @@ export class Api {
         if (event.pulse) live.onPulse(event.pulse);
         if (event.result !== undefined) return event.result;
       }
-      throw new Failure(0, '未收到完整核算结果，请重试。成绩尚未登记。');
+      throw new Failure(
+        0,
+        path.endsWith('/test') ? '连接测试中断，请重试。' : '未收到完整核算结果，请重试。成绩尚未登记。'
+      );
     }
     const reply = await res.json().catch(() => ({}));
     if (!res.ok) {

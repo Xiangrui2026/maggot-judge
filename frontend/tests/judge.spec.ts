@@ -233,6 +233,21 @@ test('admin config hides saved keys from browser responses', async ({ page }) =>
   await page.reload();
   await expect(level).toHaveValue('high');
   await shot(page, 'admin');
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/admin/models/*/test', async (route) => {
+    expect(route.request().headers().accept).toBe('text/event-stream');
+    await waiting;
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: {"pulse":{"phase":"thinking","bytes":42,"stream":true}}\n\ndata: {"result":{"streamed":true,"thinkingFallback":true}}\n\n',
+    });
+  });
+  await page.getByRole('button', { name: '测试连接' }).first().click();
+  await expect(page.getByRole('progressbar', { name: '测试连接中' })).toBeVisible();
+  release();
+  await expect(page.getByText(/连接成功，接口不支持所选思考强度/)).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: '测试连接中' })).toHaveCount(0);
 });
 test('admin controls the versioned system prompt and isolated custom providers', async ({ page }) => {
   await login(page, 'admin');

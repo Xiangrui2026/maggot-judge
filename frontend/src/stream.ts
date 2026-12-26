@@ -27,7 +27,7 @@ export interface Update<T> {
  * POST with a JSON body. A failed preview must never be resubmitted implicitly.
  */
 export async function* updates<T>(response: Response): AsyncGenerator<Update<T>> {
-  if (!response.body) throw new Error('无法接收核算结果，请重新核算');
+  if (!response.body) throw new Error('无法接收模型结果，请重试');
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let lines = '';
@@ -36,7 +36,7 @@ export async function* updates<T>(response: Response): AsyncGenerator<Update<T>>
       const next = await reader.read();
       if (next.done) break;
       lines += decoder.decode(next.value, { stream: true });
-      if (lines.length > 1024 * 1024) throw new Error('单次核算结果过大');
+      if (lines.length > 1024 * 1024) throw new Error('单次模型结果过大');
       let end: RegExpExecArray | null;
       while ((end = /\r?\n\r?\n/.exec(lines))) {
         const block = lines.slice(0, end.index);
@@ -50,7 +50,7 @@ export async function* updates<T>(response: Response): AsyncGenerator<Update<T>>
       }
     }
   } catch {
-    throw new Error('核算连接中断，请重试。成绩尚未登记。');
+    throw new Error('模型连接中断，请重试。');
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

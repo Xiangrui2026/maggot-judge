@@ -2821,3 +2821,7 @@ mj-rich {
   accent-color: var(--blue);
   vertical-align: middle;
 }
+
+.model-actions .textbtn {
+  white-space: nowrap;
+}
