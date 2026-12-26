@@ -126,6 +126,10 @@ fn router(s: App) -> Router {
             "/api/admin/models/{id}",
             axum::routing::delete(vault::remove),
         )
+        .route(
+            "/api/admin/models/{id}/thinking",
+            axum::routing::put(vault::adjust),
+        )
         .route("/api/admin/models/{id}/test", post(vault::probe))
         .route("/api/admin/tasks", post(vault::assign))
         .route("/api/login", get(auth::login))

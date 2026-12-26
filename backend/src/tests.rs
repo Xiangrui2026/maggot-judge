@@ -314,7 +314,29 @@ async fn vault_is_write_only_and_authenticated() {
     let list = t.get("admin", url).await;
     assert!(!list.to_string().contains(&key));
     assert!(list["items"][0].get("key").is_none());
+    assert_eq!(list["items"][0]["thinking"], "off");
+    let path = format!("admin/models/{}/thinking", r["id"].as_str().unwrap());
+    t.call("teacher", "PUT", &path, json!({"thinking":"high"}), 403)
+        .await;
+    t.call(
+        "admin",
+        "PUT",
+        &path,
+        json!({"thinking":{"budget":8192}}),
+        422,
+    )
+    .await;
+    t.call("admin", "PUT", &path, json!({"thinking":"high"}), 200)
+        .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT sealed FROM profiles")
+            .fetch_one(&t.s.db)
+            .await
+            .unwrap(),
+        first
+    );
     t.call("admin", "PUT", url, input, 200).await;
+    assert_eq!(t.get("admin", url).await["items"][0]["thinking"], "high");
     let second: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM profiles")
         .fetch_one(&t.s.db)
         .await

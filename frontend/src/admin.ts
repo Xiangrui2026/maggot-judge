@@ -9,6 +9,7 @@ import { NzPopconfirmModule } from 'ng-zorro-antd/popconfirm';
 import { NzAlertModule } from 'ng-zorro-antd/alert';
 import { NzResultModule } from 'ng-zorro-antd/result';
 import { Api, Icon, stamp } from './ui';
+type Thinking = 'default' | 'off' | 'low' | 'medium' | 'high';
 type Provider = 'deepseek' | 'openai' | 'anthropic' | 'compatible';
 type Task = 'analyze' | 'read' | 'grade' | 'calculate';
 interface Prompt {
@@ -19,6 +20,7 @@ interface Prompt {
   format: string;
 }
 interface Model {
+  thinking: Thinking;
   endpoint: string;
   id: string;
   model: string;
@@ -54,6 +56,15 @@ export class Admin {
   busy = false;
   active = '';
   testing = '';
+  adjusting = '';
+  thinking: Thinking = 'off';
+  levels: { value: Thinking; label: string }[] = [
+    { value: 'default', label: '模型默认' },
+    { value: 'off', label: '关闭' },
+    { value: 'low', label: '低' },
+    { value: 'medium', label: '中' },
+    { value: 'high', label: '高' },
+  ];
   error = '';
   prompt?: Prompt;
   draft = '';
@@ -129,6 +140,7 @@ export class Admin {
     this.editing = !!m;
     this.model = m?.model || 'deepseek-flash';
     this.provider = m?.provider || 'deepseek';
+    this.thinking = m?.thinking ?? 'off';
     this.key = '';
     this.error = '';
     this.modal = true;
@@ -153,6 +165,7 @@ export class Admin {
         provider: this.provider,
         model: this.model,
         key: this.key,
+        thinking: this.thinking,
         endpoint: this.provider === 'compatible' ? this.endpoint.trim() : '',
         replace: this.replacing,
       });
@@ -176,14 +189,34 @@ export class Admin {
       this.api.fail(e);
     }
   }
+  async adjust(m: Model, select: HTMLSelectElement) {
+    this.adjusting = m.id;
+    try {
+      const result = await this.api.put<{ thinking: Thinking; updated: number }>(
+        '/admin/models/' + m.id + '/thinking',
+        { thinking: select.value }
+      );
+      Object.assign(m, result);
+      this.api.note('已更新思考强度，下一次调用生效');
+    } catch (e) {
+      select.value = m.thinking;
+      this.api.fail(e);
+    } finally {
+      this.adjusting = '';
+    }
+  }
   async probe(m: Model) {
     this.testing = m.id;
     try {
-      const result = await this.api.post<{ streamed: boolean }>('/admin/models/' + m.id + '/test');
+      const result = await this.api.post<{ streamed: boolean; thinkingFallback: boolean }>(
+        '/admin/models/' + m.id + '/test'
+      );
       this.api.note(
-        result.streamed
-          ? '模型连接成功，已收到流式响应'
-          : '模型连接成功，但接口仅返回了普通 JSON，请检查流式设置'
+        result.thinkingFallback
+          ? '连接成功，接口不支持所选思考强度，已使用模型默认设置'
+          : result.streamed
+            ? '模型连接成功，已收到流式响应'
+            : '模型连接成功，但接口仅返回了普通 JSON，请检查流式设置'
       );
     } catch (e) {
       this.api.fail(e);

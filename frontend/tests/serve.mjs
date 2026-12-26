@@ -23,7 +23,10 @@ createServer(async (req, res) => {
         reply.pipe(res);
       }
     );
+    res.on('close', () => r.destroy());
     r.on('error', () => {
+      if (res.destroyed) return;
+      if (res.headersSent) return res.destroy();
       res.writeHead(502);
       res.end();
     });

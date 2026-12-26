@@ -152,7 +152,12 @@
           @if (!a.error && a.stage !== 'queued') {
             <div class="processing-pulse row wrap">
               <span class="badge" data-status="待处理">{{ describePulse(p) }}</span>
-              @if (p.bytes > 0) {
+              @if (p.phase !== 'received' && !(a.total > 1)) {
+                <progress class="thinking-meter" [attr.aria-label]="describePulse(p)"></progress>
+              }
+              @if (p.bytes > 0 && p.phase === 'thinking') {
+                <span class="muted small">思考进度 {{ p.bytes }} 字节</span>
+              } @else if (p.bytes > 0) {
                 <span class="muted small">本次已接收 {{ p.bytes }} 字节正文</span>
               }
             </div>
@@ -424,6 +429,12 @@
                             {{ p.due > api.now() ? stamp(p.due) + ' 自动重试' : '准备重试' }}</span
                           >
                         } @else if (p.pulse; as pulse) {
+                          @if (pulse.phase !== 'received' && !(p.total > 1)) {
+                            <progress
+                              class="thinking-meter"
+                              [attr.aria-label]="describePulse(pulse)"
+                            ></progress>
+                          }
                           <span
                             >{{ describePulse(pulse) }}
                             @if (pulse.bytes) {

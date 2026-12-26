@@ -19,11 +19,16 @@
   }
   <section class="panel stack">
     <h2>可用模型</h2>
-    <nz-table #models [nzData]="c.items" [nzHideOnSinglePage]="true" [nzScroll]="{ x: '750px' }">
+    <p class="muted small">
+      思考强度调整后自动保存。较高强度可能增加耗时和费用。DeepSeek
+      的低、中、高均为开启思考。接口明确拒绝思考参数时，将尝试使用模型默认设置。
+    </p>
+    <nz-table #models [nzData]="c.items" [nzHideOnSinglePage]="true" [nzScroll]="{ x: '910px' }">
       <thead>
         <tr>
           <th>服务商</th>
           <th>模型名称</th>
+          <th>思考强度</th>
           <th>密钥</th>
           <th>最近更新</th>
           <th>操作</th>
@@ -39,14 +44,27 @@
               }
             </td>
             <td>{{ m.model }}</td>
+            <td>
+              <select
+                #level
+                class="thinking-level"
+                [attr.aria-label]="m.model + ' 思考强度'"
+                [disabled]="!!adjusting || !!testing || busy"
+                (change)="adjust(m, level)"
+              >
+                @for (l of levels; track l.value) {
+                  <option [value]="l.value" [selected]="m.thinking === l.value">{{ l.label }}</option>
+                }
+              </select>
+            </td>
             <td><span class="badge" data-status="已发布">已配置</span></td>
             <td>{{ stamp(m.updated, true) }}</td>
             <td>
               <div class="row">
-                <button class="textbtn" [disabled]="!!testing" (click)="probe(m)">
+                <button class="textbtn" [disabled]="!!testing || !!adjusting" (click)="probe(m)">
                   {{ testing === m.id ? '测试中…' : '测试连接' }}
                 </button>
-                <button class="textbtn" (click)="edit(m)">替换密钥</button
+                <button class="textbtn" [disabled]="!!adjusting" (click)="edit(m)">替换密钥</button
                 ><button
                   class="textbtn danger"
                   nz-popconfirm
@@ -61,6 +79,12 @@
         }
       </tbody>
     </nz-table>
+    @if (testing) {
+      <div class="row wrap" role="status">
+        <progress class="thinking-meter" aria-label="测试连接中"></progress
+        >等待模型回复，开启思考后可能需要更长时间…
+      </div>
+    }
   </section>
   <section class="panel stack">
     <h2>任务分配</h2>
@@ -165,7 +189,11 @@
             aria-label="选择服务商"
             [(ngModel)]="provider"
             [nzDisabled]="editing"
-            (ngModelChange)="model = $event === 'deepseek' ? 'deepseek-flash' : ''; endpoint = ''"
+            (ngModelChange)="
+              model = $event === 'deepseek' ? 'deepseek-flash' : '';
+              endpoint = '';
+              thinking = $event === 'deepseek' ? 'off' : 'default'
+            "
             ><nz-option nzLabel="DeepSeek" nzValue="deepseek" /><nz-option
               nzLabel="OpenAI"
               nzValue="openai" /><nz-option nzLabel="Anthropic" nzValue="anthropic" /><nz-option
@@ -196,6 +224,14 @@
             placeholder="服务商提供的模型标识"
             autocomplete="off"
         /></label>
+        <label
+          >思考强度
+          <select class="thinking-level" [(ngModel)]="thinking">
+            @for (l of levels; track l.value) {
+              <option [value]="l.value">{{ l.label }}</option>
+            }
+          </select>
+        </label>
         <label
           >API Key<input
             nz-input

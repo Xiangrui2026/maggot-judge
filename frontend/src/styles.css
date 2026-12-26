@@ -2802,3 +2802,22 @@ mj-rich {
   height: 7px;
   width: 100%;
 }
+
+.thinking-level {
+  min-width: 108px;
+  padding: 6px 9px;
+  background: white;
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: inherit;
+}
+.thinking-level:focus-visible {
+  outline: 2px solid var(--blue);
+}
+.thinking-meter {
+  width: min(154px, 100%);
+  height: 7px;
+  accent-color: var(--blue);
+  vertical-align: middle;
+}

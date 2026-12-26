@@ -218,12 +218,20 @@ test('admin config hides saved keys from browser responses', async ({ page }) =>
   await expect(page.getByText('添加模型', { exact: true })).toBeVisible();
   await page.getByText('添加模型', { exact: true }).click();
   const secret = 'local-' + Date.now();
-  await page.getByPlaceholder('服务商提供的模型标识').fill('demo-' + Date.now());
+  const model = 'demo-' + Date.now();
+  await page.getByPlaceholder('服务商提供的模型标识').fill(model);
+  await page.locator('.ant-modal .thinking-level').selectOption('medium');
   await page.getByPlaceholder('输入新密钥').fill(secret);
   await page.getByText('加密保存', { exact: true }).click();
   await expect(page.getByText('已配置', { exact: true }).first()).toBeVisible();
   const res = await page.request.get('/api/admin/models');
   expect(await res.text()).not.toContain(secret);
+  const level = page.getByLabel(model + ' 思考强度');
+  await expect(level).toHaveValue('medium');
+  await level.selectOption('high');
+  await expect(page.getByText('已更新思考强度，下一次调用生效')).toBeVisible();
+  await page.reload();
+  await expect(level).toHaveValue('high');
   await shot(page, 'admin');
 });
 test('admin controls the versioned system prompt and isolated custom providers', async ({ page }) => {
@@ -762,7 +770,12 @@ test('teacher sees live per-paper marking updates and teacher-only warnings', as
               detail: '评阅第 4 题的作答与给分点',
               pulse: { phase: 'receiving', stream: true, time: now, bytes: 815 },
             },
-            s2: { stage: 'queued' },
+            s2: {
+              stage: 'mark',
+              done: 0,
+              total: 1,
+              pulse: { phase: 'thinking', stream: true, time: now, bytes: 640 },
+            },
           },
         }) +
         '\n\n',
@@ -772,7 +785,9 @@ test('teacher sees live per-paper marking updates and teacher-only warnings', as
   const table = page.locator('tbody');
   await expect(table).toContainText('815 字节');
   await expect(table).toContainText('有作答需要核对');
-  await expect(table.getByRole('progressbar')).toHaveAttribute('value', '3');
+  await expect(table.locator('progress[value]')).toHaveAttribute('value', '3');
+  await expect(table.getByRole('progressbar', { name: '模型正在思考' })).toBeVisible();
+  await expect(table).toContainText('640 字节');
   await page.locator('nz-switch button').click();
   await expect(table).toContainText('评阅第 4 题');
   await shot(page, 'grading-stream');

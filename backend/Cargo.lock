@@ -1159,11 +1159,12 @@ dependencies = [
 
 [[package]]
 name = "multi-llm-lib"
-version = "0.1.0"
-source = "git+https://github.com/Xiangrui2026/multi-llm-lib?rev=800a29f37e4e7e2e8ed998ee7226ad38710e04c0#800a29f37e4e7e2e8ed998ee7226ad38710e04c0"
+version = "0.2.0"
+source = "git+https://github.com/Xiangrui2026/multi-llm-lib?rev=7eeeaee491710024976fe5b0648b6274ff8fabf4#7eeeaee491710024976fe5b0648b6274ff8fabf4"
 dependencies = [
  "base64 0.22.1",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
 ]

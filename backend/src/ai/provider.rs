@@ -1,6 +1,6 @@
 //! Keep exam prompts and schema validation here. The shared adapter owns the wire protocol.
 use super::*;
-use multi_llm_lib::{Event, Input, Model, Options};
+use multi_llm_lib::{Event, Fallback, Input, Model, Options, Thinking, Unsupported};
 use serde::de::DeserializeOwned;
 
 pub struct Vision {
@@ -8,21 +8,37 @@ pub struct Vision {
     options: Options,
 }
 impl Vision {
-    pub fn new(provider: &str, model: String, secret: String, url: &str) -> Result<Self> {
+    pub fn new(
+        provider: &str,
+        model: String,
+        secret: String,
+        url: &str,
+        level: Thinking,
+    ) -> Result<Self> {
         let model = Model::new(provider, model, secret, url)?.batch_timeouts();
-        let mut options = Options::default().allow_gateway_response().json_object();
+        let mut options = Options::default()
+            .allow_gateway_response()
+            .thinking(level)
+            .allow_fallback(Fallback::compatible());
+        // Gateways historically rely on the prompt. DeepSeek cannot combine
+        // enabled thinking with response_format. Always validate the schema below.
+        if provider == "openai"
+            || (provider == "deepseek" && matches!(level, Thinking::Off | Thinking::Default))
+        {
+            options = options.json_object();
+        }
         // Existing compatible gateways own their generation limits.
         if provider != "compatible" {
             options = options.max_tokens(16384)
         }
         Ok(Self { model, options })
     }
-    pub async fn probe(&self) -> Result<bool> {
-        let (passed, streamed): (bool, bool) = self
+    pub async fn probe(&self) -> Result<(bool, bool)> {
+        let (passed, streamed, defaulted): (bool, bool, bool) = self
             .invoke_with_mode("", "检查连接，只输出 JSON 对象 {\"ok\":true}", &[], "ok")
             .await?;
         check(passed, "连接测试失败")?;
-        Ok(streamed)
+        Ok((streamed, defaulted))
     }
     pub(super) async fn call<T: DeserializeOwned>(
         &self,
@@ -41,7 +57,7 @@ impl Vision {
     ) -> Result<T> {
         self.invoke_with_mode(task_system, instruction, groups, field)
             .await
-            .map(|(value, _)| value)
+            .map(|(value, _, _)| value)
     }
     fn input(
         task_system: &str,
@@ -75,25 +91,36 @@ impl Vision {
         instruction: &str,
         groups: &[(&str, &Pages)],
         field: &str,
-    ) -> Result<(T, bool)> {
+    ) -> Result<(T, bool, bool)> {
         let (system, input) = Self::input(task_system, instruction, groups)?;
         let mut options = self.options.clone();
         if matches!(field, "ok" | "calculation") {
-            options = options.timeout(Duration::from_secs(225))
+            options = options.timeout(Duration::from_secs(540))
         }
-        let mut last = None;
+        let mut last: Option<(&str, std::time::Instant)> = None;
         let output = self
             .model
             .send(&system, input, &options, |event| {
                 let update = match event {
                     Event::Waiting => Some(("waiting", true, 0)),
-                    Event::Receiving { bytes, .. }
-                        if last.is_none_or(|t: std::time::Instant| {
-                            t.elapsed() >= Duration::from_secs(3)
-                        }) =>
-                    {
-                        last = Some(std::time::Instant::now());
-                        Some(("receiving", true, bytes))
+                    Event::Degraded {
+                        feature: Unsupported::Thinking,
+                    } => Some(("defaulted", true, 0)),
+                    Event::Degraded { .. } => Some(("nonstream", false, 0)),
+                    Event::Thinking { bytes } | Event::Receiving { bytes, .. } => {
+                        let phase = if matches!(event, Event::Thinking { .. }) {
+                            "thinking"
+                        } else {
+                            "receiving"
+                        };
+                        if last.is_none_or(|(prev, t)| {
+                            prev != phase || t.elapsed() >= Duration::from_secs(2)
+                        }) {
+                            last = Some((phase, std::time::Instant::now()));
+                            Some((phase, true, bytes))
+                        } else {
+                            None
+                        }
                     }
                     Event::Received { streamed, bytes } => Some(("received", streamed, bytes)),
                     _ => None,
@@ -107,6 +134,7 @@ impl Vision {
             .await?;
         let malformed = || Error::batch("模型未返回完整的结构化数据");
         let streamed = output.streamed;
+        let defaulted = output.degraded.contains(&Unsupported::Thinking);
         let output = output.text.trim();
         let output = output
             .strip_prefix("```json")
@@ -120,7 +148,7 @@ impl Vision {
             &format!("模型响应缺少 {field} 字段，请检查系统提示词及接口兼容性"),
         )?;
         serde_json::from_value(body[field].take())
-            .map(|value| (value, streamed))
+            .map(|value| (value, streamed, defaulted))
             .map_err(|_| {
                 Error::bad(format!(
                     "模型返回的 {field} 格式不符，请检查题型、分数和配图坐标，补充本卷提示后重试"
@@ -142,6 +170,7 @@ fn every_model_requests_streaming_for_text_and_images() {
             } else {
                 ""
             },
+            Thinking::Default,
         )
         .unwrap();
         for groups in [vec![], vec![("paper", jpeg.as_slice())]] {
@@ -154,6 +183,23 @@ fn every_model_requests_streaming_for_text_and_images() {
             assert_eq!(payload["stream"], true);
             assert!(!payload.to_string().contains("unused"));
             assert_eq!(payload.to_string().contains("AQID"), !groups.is_empty());
+        }
+    }
+}
+
+#[test]
+fn explicit_thinking_keeps_valid_structured_requests() {
+    for provider in ["deepseek", "openai", "anthropic"] {
+        let v = Vision::new(provider, "mock".into(), "unused".into(), "", Thinking::High).unwrap();
+        let body = v
+            .model
+            .try_payload("system", Input::text("hello"), &v.options)
+            .unwrap();
+        assert_eq!(body.get("response_format").is_some(), provider == "openai");
+        if provider == "openai" {
+            assert_eq!(body["reasoning_effort"], "high");
+        } else {
+            assert_eq!(body["thinking"]["type"], "enabled");
         }
     }
 }

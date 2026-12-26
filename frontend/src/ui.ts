@@ -470,9 +470,9 @@ export class Api {
         body: form ? body : JSON.stringify(body),
         cache: 'no-store',
         signal: live
-          ? AbortSignal.any([live.signal, AbortSignal.timeout(260000)])
+          ? AbortSignal.any([live.signal, AbortSignal.timeout(580000)])
           : AbortSignal.timeout(
-              form || path.endsWith('/test') || path.endsWith('/calculate') ? 240000 : 20000
+              path.endsWith('/test') || path.endsWith('/calculate') ? 570000 : form ? 240000 : 20000
             ),
       });
     } catch {

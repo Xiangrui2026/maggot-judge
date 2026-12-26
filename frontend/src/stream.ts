@@ -1,6 +1,6 @@
 /** Progress intentionally excludes model text and private reasoning. */
 export interface Pulse {
-  phase: 'waiting' | 'receiving' | 'received';
+  phase: 'waiting' | 'thinking' | 'defaulted' | 'nonstream' | 'receiving' | 'received';
   stream: boolean;
   time: number;
   bytes: number;
@@ -8,6 +8,9 @@ export interface Pulse {
 
 export function describePulse(p: Pulse) {
   if (p.phase === 'waiting') return '等待模型响应';
+  if (p.phase === 'thinking') return '模型正在思考';
+  if (p.phase === 'defaulted') return '接口不支持此强度，改用模型默认设置';
+  if (p.phase === 'nonstream') return '接口不支持流式输出，等待完整回复';
   if (!p.stream) return '收到兼容响应';
   return p.phase === 'receiving' ? '正在流式接收' : '本次流式响应已结束';
 }

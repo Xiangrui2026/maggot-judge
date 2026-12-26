@@ -179,6 +179,9 @@
             }
             <p class="pre">{{ c.explanation }}</p>
           } @else {
+            @if (calculating) {
+              <progress class="thinking-meter" aria-label="正在核算"></progress>
+            }
             <span aria-live="polite">{{ calculating || '待重新核算' }}</span>
           }
         </section>

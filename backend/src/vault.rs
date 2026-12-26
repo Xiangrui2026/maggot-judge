@@ -2,8 +2,27 @@ use super::*;
 use ai::Vision;
 use axum::extract::Path;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use multi_llm_lib::Thinking;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::Deserialize;
+use sqlx::types::Json as Data;
+
+fn effective(provider: &str, value: Option<Data<Thinking>>) -> Thinking {
+    value.map(|v| v.0).unwrap_or(if provider == "deepseek" {
+        Thinking::Off
+    } else {
+        Thinking::Default
+    })
+}
+fn validate_thinking(level: Thinking) -> Result<()> {
+    check(
+        matches!(
+            level,
+            Thinking::Default | Thinking::Off | Thinking::Low | Thinking::Medium | Thinking::High
+        ),
+        "请选择有效的思考强度",
+    )
+}
 
 fn context(provider: &str, endpoint: &str) -> String {
     if endpoint.is_empty() {
@@ -92,12 +111,25 @@ impl Vault {
         String::from_utf8(clear.to_vec()).map_err(|_| crypto())
     }
     async fn model(&self, db: &SqlitePool, task: &str, profile: Option<&str>) -> Result<Vision> {
-        type Profile = (String, String, String, Vec<u8>, String);
-        let row:Option<Profile>=sqlx::query_as("SELECT id,provider,model,sealed,endpoint FROM profiles WHERE id=coalesce(?,(SELECT profile FROM tasks WHERE task=?))").bind(profile).bind(task).fetch_optional(db).await?;
-        let (id, provider, model, data, endpoint) =
+        type Profile = (
+            String,
+            String,
+            String,
+            Vec<u8>,
+            String,
+            Option<Data<Thinking>>,
+        );
+        let row:Option<Profile>=sqlx::query_as("SELECT id,provider,model,sealed,endpoint,thinking FROM profiles WHERE id=coalesce(?,(SELECT profile FROM tasks WHERE task=?))").bind(profile).bind(task).fetch_optional(db).await?;
+        let (id, provider, model, data, endpoint, thinking) =
             row.ok_or_else(|| Error::bad("该任务尚未配置模型，请联系管理员"))?;
         let secret = self.decrypt(&id, &context(&provider, &endpoint), &model, data)?;
-        Vision::new(&provider, model, secret, &endpoint)
+        Vision::new(
+            &provider,
+            model,
+            secret,
+            &endpoint,
+            effective(&provider, thinking),
+        )
     }
     /// An explicit smoke-test selection must never fall back to live task
     /// assignments or write new ones, even if no matching model exists.
@@ -181,8 +213,8 @@ pub(crate) async fn audit(
 pub async fn list(State(s): State<App>, u: User) -> Reply {
     admin(&u)?;
     let mut tx = s.db.begin().await?;
-    let rows = sqlx::query_as::<_, (String, String, String, i64, String)>(
-        "SELECT id,provider,model,updated,endpoint FROM profiles ORDER BY updated DESC",
+    let rows = sqlx::query_as::<_, (String, String, String, i64, String, Option<Data<Thinking>>)>(
+        "SELECT id,provider,model,updated,endpoint,thinking FROM profiles ORDER BY updated DESC",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -193,7 +225,7 @@ pub async fn list(State(s): State<App>, u: User) -> Reply {
             .into_iter()
             .collect();
     Ok(Json(
-        json!({"demo":s.vault.demo,"items":rows.into_iter().map(|(id,provider,model,updated,endpoint)|json!({"endpoint":endpoint,"id":id,"provider":provider,"model":model,"updated":updated})).collect::<Vec<_>>(),"tasks":tasks}),
+        json!({"demo":s.vault.demo,"items":rows.into_iter().map(|(id,provider,model,updated,endpoint,thinking)|json!({"thinking":effective(&provider,thinking),"endpoint":endpoint,"id":id,"provider":provider,"model":model,"updated":updated})).collect::<Vec<_>>(),"tasks":tasks}),
     ))
 }
 #[derive(Deserialize)]
@@ -206,6 +238,8 @@ pub struct Input {
     endpoint: String,
     #[serde(default)]
     replace: Option<String>,
+    #[serde(default)]
+    thinking: Option<Thinking>,
 }
 pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply {
     admin(&u)?;
@@ -230,7 +264,9 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
         !endpoint.contains(secret) && !endpoint.contains("sk-"),
         "请勿在服务地址中包含密钥",
     )?;
-    let _ = Vision::new(&v.provider, model.into(), secret.into(), &endpoint)?;
+    let level = effective(&v.provider, v.thinking.map(Data));
+    validate_thinking(level)?;
+    let _ = Vision::new(&v.provider, model.into(), secret.into(), &endpoint, level)?;
     let mut tx = db::write(&s).await?;
     let old: Option<String> =
         sqlx::query_scalar("SELECT id FROM profiles WHERE provider=? AND model=? AND endpoint=?")
@@ -252,11 +288,41 @@ pub async fn save(State(s): State<App>, u: User, Json(v): Json<Input>) -> Reply 
     let data = s
         .vault
         .seal(&id, &context(&v.provider, &endpoint), model, secret)?;
-    sqlx::query("INSERT INTO profiles VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,updated=excluded.updated").bind(&id).bind(&v.provider).bind(model).bind(data).bind(now()).bind(&endpoint).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO profiles(id,provider,model,sealed,updated,endpoint,thinking) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,updated=excluded.updated,thinking=coalesce(excluded.thinking, profiles.thinking)")
+      .bind(&id).bind(&v.provider).bind(model).bind(data).bind(now()).bind(&endpoint).bind(v.thinking.map(Data)).execute(&mut *tx).await?;
     audit(&mut tx, &u.sub, "save", &id).await?;
     tx.commit().await?;
     Ok(Json(json!({"id":id})))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preference {
+    thinking: Thinking,
+}
+pub async fn adjust(
+    State(s): State<App>,
+    u: User,
+    Path(id): Path<String>,
+    Json(v): Json<Preference>,
+) -> Reply {
+    admin(&u)?;
+    validate_thinking(v.thinking)?;
+    let mut tx = db::write(&s).await?;
+    let updated = now();
+    let n = sqlx::query("UPDATE profiles SET thinking=?,updated=? WHERE id=?")
+        .bind(Data(v.thinking))
+        .bind(updated)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    check(n == 1, "未找到该模型")?;
+    audit(&mut tx, &u.sub, "thinking", &id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"thinking":v.thinking,"updated":updated})))
+}
+
 #[derive(Deserialize, serde::Serialize)]
 pub struct Assign {
     analyze: String,
@@ -295,8 +361,10 @@ pub async fn remove(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
 }
 pub async fn probe(State(s): State<App>, u: User, Path(id): Path<String>) -> Reply {
     admin(&u)?;
-    let streamed = s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
-    Ok(Json(json!({"ok":true, "streamed":streamed})))
+    let (streamed, defaulted) = s.vault.model(&s.db, "", Some(&id)).await?.probe().await?;
+    Ok(Json(
+        json!({"ok":true, "streamed":streamed, "thinkingFallback":defaulted}),
+    ))
 }
 
 #[cfg(test)]
@@ -331,6 +399,7 @@ async fn upgrades_keep_existing_credentials_assignments_and_student_records() {
     for sql in [
         include_str!("../migrations/0004_illustrations.sql"),
         include_str!("../migrations/0005_endpoints.sql"),
+        include_str!("../migrations/0010_thinking.sql"),
     ] {
         let mut tx = db.begin().await.unwrap();
         sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
