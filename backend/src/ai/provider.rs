@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 pub struct Vision {
     model: Model,
     options: Options,
+    gate: Arc<limits::Gate>,
 }
 impl Vision {
     pub fn new(
@@ -15,6 +16,7 @@ impl Vision {
         url: &str,
         level: Thinking,
     ) -> Result<Self> {
+        let gate = limits::gate(provider, url, &secret);
         let model = Model::new(provider, model, secret, url)?.batch_timeouts();
         let mut options = Options::default()
             .allow_gateway_response()
@@ -31,7 +33,11 @@ impl Vision {
         if provider != "compatible" {
             options = options.max_tokens(16384)
         }
-        Ok(Self { model, options })
+        Ok(Self {
+            model,
+            options,
+            gate,
+        })
     }
     pub async fn probe(&self) -> Result<(bool, bool)> {
         let (passed, streamed, defaulted): (bool, bool, bool) = self
@@ -92,6 +98,8 @@ impl Vision {
         groups: &[(&str, &Pages)],
         field: &str,
     ) -> Result<(T, bool, bool)> {
+        let _slot = queue::permit().await;
+        let permit = self.gate.acquire().await;
         let (system, input) = Self::input(task_system, instruction, groups)?;
         let mut options = self.options.clone();
         if matches!(field, "ok" | "calculation") {
@@ -131,7 +139,23 @@ impl Vision {
                     }
                 }
             })
-            .await?;
+            .await;
+        let output = match output {
+            Ok(output) => {
+                permit.success();
+                output
+            }
+            Err(error) => {
+                use multi_llm_lib::Kind;
+                if matches!(
+                    error.kind,
+                    Kind::Http(408 | 429 | 502..=504) | Kind::Transport
+                ) {
+                    permit.throttle(None);
+                }
+                return Err(error.into());
+            }
+        };
         let malformed = || Error::batch("模型未返回完整的结构化数据");
         let streamed = output.streamed;
         let defaulted = output.degraded.contains(&Unsupported::Thinking);
@@ -143,6 +167,9 @@ impl Vision {
             .unwrap_or(output)
             .trim();
         let mut body: Value = serde_json::from_str(output).map_err(|_| malformed())?;
+        if field == "contact" && body.get("contact").is_none() {
+            body = json!({"contact":body});
+        }
         check(
             body.get(field).is_some(),
             &format!("模型响应缺少 {field} 字段，请检查系统提示词及接口兼容性"),

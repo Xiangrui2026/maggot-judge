@@ -117,6 +117,9 @@ pub async fn action(
     }
     let updated = attempt(&mut tx, &aid).await?;
     tx.commit().await?;
+    if updated.state == "queued" {
+        s.pools.notify(queue::Pool::Prep);
+    }
     Ok(Json(updated.summary()))
 }
 async fn finish(
@@ -171,6 +174,7 @@ pub async fn expire(s: &App) -> Result<()> {
         };
         finish(&mut tx, &a, &qs, &a.answers, end).await?;
         tx.commit().await?;
+        s.pools.notify(queue::Pool::Prep);
     }
     Ok(())
 }
@@ -271,6 +275,7 @@ pub async fn import(
     put_pdf(&mut tx, &eid, &aid, &data).await?;
     enqueue(&mut tx, &eid, &aid).await?;
     tx.commit().await?;
+    s.pools.notify(queue::Pool::Prep);
     Ok(Json(json!({"id":aid})))
 }
 pub async fn inspect(State(s): State<App>, u: User, Path(aid): Path<String>) -> Reply {
@@ -418,7 +423,7 @@ pub async fn review(
         .bind(&aid)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE attempts SET state='graded',score=$1,objective=$2,answers=$3,reviewed=$4,calculation=$5,version=version+1,error=NULL WHERE id=$6")
+    sqlx::query("UPDATE attempts SET state='graded',score=$1,objective=$2,answers=$3,reviewed=$4,calculation=$5,version=version+1,error=NULL,retry_question=NULL WHERE id=$6")
  .bind(total).bind(points).bind(Data(v.answers)).bind(Data(v.marks)).bind(calculation).bind(&aid).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"score":units(total)})))
@@ -433,7 +438,10 @@ pub async fn retry(State(s): State<App>, u: User, Path(aid): Path<String>) -> Re
         .execute(&mut *tx)
         .await?;
     enqueue(&mut tx, &a.exam, &aid).await?;
+    sqlx::query("UPDATE jobs SET priority=100,only_question=a.retry_question FROM attempts a WHERE jobs.target=a.id AND a.id=$1")
+        .bind(&aid).execute(&mut *tx).await?;
     tx.commit().await?;
+    s.pools.notify(queue::Pool::Prep);
     Ok(Json(json!({"ok":true})))
 }
 pub async fn results(State(s): State<App>, u: User, Path(eid): Path<String>) -> Reply {

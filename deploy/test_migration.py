@@ -69,6 +69,33 @@ def refused(pg, db, importing=False):
     raise AssertionError("an invalid migration passed")
 
 
+def upgrade(pg):
+    """Check that the v1->v2 migration preserves live identifiers and checkpoints."""
+    ddl = m.SQL.with_name("002_parallel.sql").read_text(encoding="utf-8")
+    pg.execute("UPDATE migration_guard SET verified=true")
+    pg.execute("INSERT INTO jobs(exam,target,tries,due) VALUES('e','e',1,67890),('e','a',2,12345)")
+    pg.execute("""INSERT INTO analysis_runs(exam,fingerprint,job,started,updated,progress)
+                  SELECT 'e','history',seq,1,1,'{}' FROM jobs WHERE target='e'""")
+    pg.execute("INSERT INTO analysis_parts VALUES ('e','outline-1-2','[]')")
+    pg.execute(ddl)
+    assert pg.execute("SELECT app, version, verified FROM migration_guard").fetchone() == ("judge", 2, True)
+    assert pg.execute("""SELECT p.status,p.tries,p.due,j.target FROM parse_jobs p JOIN jobs j ON j.seq=p.job
+                         WHERE p.stage='paper'""").fetchall() == [("pending", 1, 67890, "e")]
+    assert pg.execute("SELECT priority,status,tries,due FROM jobs WHERE target='a'").fetchone() == (20, "pending", 2, 12345)
+    assert pg.execute("SELECT priority FROM jobs WHERE target='new'").fetchone() == (50,)
+    assert pg.execute("SELECT part FROM analysis_parts").fetchone() == ("outline-1-2",)
+    assert pg.execute("SELECT count(*) FROM tasks WHERE task IN ('layout','grade_fast','grade_strong') AND profile IS NULL").fetchone() == (3,)
+    assert pg.execute("SELECT count(*) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname IN ('parse_jobs_seq_seq','question_jobs_seq_seq','reduce_jobs_seq_seq') AND relkind='S'").fetchone() == (3,)
+    # Repeat imports must fail before touching existing queues.
+    try:
+        with pg.transaction():
+            pg.execute(ddl)
+    except psycopg.errors.RaiseException:
+        pass
+    else:
+        raise AssertionError("parallel queue schema accepted a second migration")
+
+
 def test():
     schema = "test_import_" + secrets.token_hex(10)
     with TemporaryDirectory() as temp, psycopg.connect(os.environ["TEST_DATABASE_URL"]) as pg:
@@ -103,6 +130,7 @@ def test():
         refused(pg, source)
         if m.APP == "judge":
             assert pg.execute("INSERT INTO jobs(exam,target) VALUES ('e','new') RETURNING seq").fetchone() == (73,)
+            upgrade(pg)
         pg.rollback()
     print(m.APP, "migration, verification and rejection checks passed")
 

@@ -1,10 +1,18 @@
+//! Independent, bounded consumers for papers, preparation, individual written
+//! questions and reduction. Timers, lease recovery and model I/O are separate.
 use super::*;
-use crate::checkpoint::Resumable;
-use crate::{db::*, domain::*};
+use crate::{
+    checkpoint::Resumable,
+    db::*,
+    domain::*,
+    queue::{Pool, QueueBackend, Ticket},
+};
+use futures_util::FutureExt;
 use sqlx::types::Json as Data;
+mod marking;
+mod regrade;
+pub use regrade::regrade;
 
-// A single replica, with a dedicated serial AI queue and independent timer.
-// Pending jobs survive abrupt shutdown. Results and dequeues commit together.
 pub fn spawn(s: App) {
     let timer = s.clone();
     tokio::spawn(async move {
@@ -15,134 +23,223 @@ pub fn spawn(s: App) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
+    for pool in queue::POOLS {
+        for _ in 0..pool.size() {
+            let service = s.clone();
+            tokio::spawn(async move {
+                loop {
+                    // A panic leaves a recoverable lease, not a smaller pool.
+                    match std::panic::AssertUnwindSafe(dispatch(&service, pool))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(Ok(true)) => continue,
+                        Ok(Ok(false)) => {}
+                        _ => eprintln!("{pool:?} worker will retry"),
+                    }
+                    service.pools.wait(pool).await;
+                }
+            });
+        }
+    }
     tokio::spawn(async move {
         loop {
-            match tick(&s).await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(_) => eprintln!("job dispatcher will retry"),
+            if reap(&s).await.is_err() {
+                eprintln!("job recovery will retry")
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
 }
+
 #[derive(sqlx::FromRow)]
 struct Job {
     seq: i64,
     exam: String,
     target: String,
-    tries: i64,
+    priority: i32,
+    only_question: Option<i64>,
     analysis_system: Option<String>,
     previous_draft: Option<Data<Value>>,
     figures_only: bool,
 }
-pub async fn tick(s: &App) -> Result<bool> {
-    let Some(j) = sqlx::query_as::<_, Job>("SELECT * FROM jobs WHERE due<=$1 ORDER BY seq LIMIT 1")
-        .bind(now())
-        .fetch_optional(&s.db)
-        .await?
-    else {
+async fn job(c: &mut PgConnection, seq: i64) -> Result<Job> {
+    Ok(sqlx::query_as("SELECT * FROM jobs WHERE seq=$1")
+        .bind(seq)
+        .fetch_one(c)
+        .await?)
+}
+
+pub(crate) async fn dispatch(s: &App, pool: Pool) -> Result<bool> {
+    let Some(t) = s.db.claim(pool).await? else {
         return Ok(false);
     };
-    let result = if j.exam == j.target {
-        progress::during(&s.db, j.seq, analyze(s, &j)).await
-    } else {
-        progress::during(&s.db, j.seq, grade(s, &j)).await
+    let work = async {
+        let j = job(&mut *s.db.acquire().await?, t.job).await?;
+        // octet_length on a bytea does not fetch the toasted PDF. Reserve
+        // working space before loading it, without holding a SQL connection.
+        let _images = if matches!(pool, Pool::Parse | Pool::Prep) {
+            let size: i64 = sqlx::query_scalar(
+                "SELECT coalesce(sum(octet_length(pdf)),0) FROM documents WHERE exam=$1 AND
+                (($1=$2 AND slot IN ('paper','key','new-paper','new-key')) OR slot=$2)",
+            )
+            .bind(&j.exam)
+            .bind(&j.target)
+            .fetch_one(&s.db)
+            .await?;
+            Some(s.pools.reserve_images(pool, size).await)
+        } else {
+            None
+        };
+        // Keep a small dispatch future even when a different pool has a
+        // deeply nested planner. Allocate only the active job's state.
+        match pool {
+            Pool::Parse => Box::pin(analyze(s, &j, &t)).await,
+            Pool::Prep => Box::pin(marking::prepare(s, &j, &t)).await,
+            Pool::Grade => Box::pin(marking::grade(s, &j, &t)).await,
+            Pool::Reduce => Box::pin(marking::reduce(s, &j, &t)).await,
+        }
     };
-    settle(s, &j, result).await?;
+    leased(s, &t, Duration::from_secs(queue::LEASE as u64 / 3), work).await?;
     Ok(true)
 }
 
-// Keep model requests serial while allowing queued student work to advance
-// between two committed checkpoints of a long paper. Never recurse into another
-// analysis. A sheet failure/retry belongs to that sheet alone.
-pub(crate) async fn grade_waiting(s: &App, analysis: i64) -> Result<()> {
-    let Some(job) = sqlx::query_as::<_, Job>(
-        "SELECT * FROM jobs WHERE due<=$1 AND exam<>target ORDER BY seq LIMIT 1",
-    )
-    .bind(now())
-    .fetch_optional(&s.db)
-    .await?
-    else {
-        return Ok(());
+// Poll the entire renewal future alongside the job, including database I/O.
+// A checkpoint can already hold the very row being renewed, so pausing the
+// job until that UPDATE completes would prevent its transaction from closing.
+pub(crate) async fn leased(
+    s: &App,
+    t: &Ticket,
+    period: Duration,
+    work: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let work = queue::scope(s, t, progress::during(&s.db, t.job, work));
+    let renew = async {
+        loop {
+            tokio::time::sleep(period).await;
+            if !s.db.renew(t).await? {
+                return Ok(());
+            }
+        }
     };
-    sqlx::query(
-        "UPDATE analysis_runs SET progress=jsonb_set(progress::jsonb,'{detail}',to_jsonb($1::text))::json,updated=$2 WHERE job=$3",
-    )
-    .bind("本批结果已保存。队列正在处理一份答卷，随后继续解析本卷。")
-    .bind(now())
-    .bind(analysis)
-    .execute(&s.db)
-    .await?;
-    let result = progress::during(&s.db, job.seq, grade(s, &job)).await;
-    settle(s, &job, result).await
+    tokio::select! {
+        result=work => match result {
+            Ok(()) => Ok(()),
+            Err(error) => fail(s, t, error, false).await,
+        },
+        result=renew => result,
+    }
 }
 
-async fn settle(s: &App, j: &Job, result: Result<()>) -> Result<()> {
-    if let Err(err) = result {
-        let mut tx = write(s).await?;
-        let tries = sqlx::query_scalar::<_, i64>("SELECT tries FROM jobs WHERE seq=$1")
-            .bind(j.seq)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or(j.tries);
-        if j.exam == j.target {
-            sqlx::query("UPDATE analysis_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE exam=$3 AND job=$4")
-              .bind(&err.message).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
+pub(crate) async fn reap(s: &App) -> Result<()> {
+    for pool in queue::POOLS {
+        for stale in s.db.expired(pool).await? {
+            fail(
+                s,
+                &stale,
+                Error::unavailable("任务租约到期，工作进程未按时返回"),
+                true,
+            )
+            .await?;
         }
-        if j.exam != j.target {
-            sqlx::query("UPDATE grading_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE attempt=$3 AND job=$4").bind(&err.message).bind(now()).bind(&j.target).bind(j.seq).execute(&mut *tx).await?;
-        }
-        if err.can_retry() && tries < 2 {
-            sqlx::query("UPDATE jobs SET tries=tries+1,due=$1 WHERE seq=$2")
-                .bind(now() + [10, 45][tries as usize])
-                .bind(j.seq)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            let query = if j.figures_only {
-                "UPDATE exams SET state='draft',error=$1,version=version+1 WHERE id=$2 AND state='analyzing'"
-            } else if j.exam == j.target {
-                "UPDATE exams SET state='failed',error=$1,version=version+1 WHERE id=$2 AND state='analyzing'"
-            } else {
-                "UPDATE attempts SET state='failed',error=$1,version=version+1 WHERE id=$2 AND state='queued'"
-            };
-            let message = if j.figures_only {
-                format!(
-                    "{}。原草稿和配图没有改动。",
-                    err.context("配图校对").message
-                )
-            } else if let Some(previous) = j.previous_draft.as_ref() {
-                sqlx::query("UPDATE exams SET settings=$1,paper_source=$2,key_source=$3,prompt_revision=$4 WHERE id=$5 AND state='analyzing'")
-                    .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
-                    .bind(previous["key"].as_str()).bind(previous["prompt"].as_i64())
-                    .bind(&j.exam).execute(&mut *tx).await?;
-                sqlx::query(
-                    "DELETE FROM documents WHERE exam=$1 AND slot IN ('new-paper','new-key')",
-                )
-                .bind(&j.exam)
-                .execute(&mut *tx)
-                .await?;
-                format!(
-                    "{}。已恢复上次保存的草稿和材料，请重新填写修改内容后重试。",
-                    err.context("试卷解析").message
-                )
-            } else if j.exam == j.target {
-                err.context("试卷解析").message
-            } else {
-                err.message
-            };
-            sqlx::query(query)
-                .bind(message)
-                .bind(&j.target)
-                .execute(&mut *tx)
-                .await?;
-            done(&mut tx, j.seq).await?;
-        }
-        tx.commit().await?;
     }
     Ok(())
 }
+
+// The integration harness processes one submitted parent, through the same
+// dispatchers, without starting permanent background tasks.
+#[cfg(test)]
+pub async fn tick(s: &App) -> Result<bool> {
+    if dispatch(s, Pool::Parse).await? {
+        return Ok(true);
+    }
+    let mut worked = dispatch(s, Pool::Prep).await?;
+    while dispatch(s, Pool::Grade).await? {
+        worked = true;
+    }
+    while dispatch(s, Pool::Reduce).await? {
+        worked = true;
+    }
+    Ok(worked)
+}
+
+async fn fail(s: &App, t: &Ticket, err: Error, expired: bool) -> Result<()> {
+    let mut tx = write(s).await?;
+    if !t.lock(&mut tx, expired).await? {
+        return Ok(());
+    }
+    let j = job(&mut tx, t.job).await?;
+    let retry = err.can_retry() && t.tries + 1 < queue::MAX_TRIES;
+    let message = err.message.chars().take(500).collect::<String>();
+    if t.pool == Pool::Parse {
+        sqlx::query("UPDATE analysis_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE exam=$3 AND job=$4")
+            .bind(&message).bind(now()).bind(&j.exam).bind(j.seq).execute(&mut *tx).await?;
+    } else if t.pool != Pool::Grade {
+        // Per-question retries already have their own error and due time.
+        // Keep the parent -> grading_runs lock order used at fan-in.
+        sqlx::query("UPDATE grading_runs SET progress=jsonb_set(progress::jsonb,'{error}',to_jsonb($1::text))::json,updated=$2 WHERE attempt=$3 AND job=$4")
+            .bind(&message).bind(now()).bind(&j.target).bind(j.seq).execute(&mut *tx).await?;
+    }
+    let mut reduce = false;
+    if retry {
+        t.status(
+            &mut tx,
+            "pending",
+            Some(&message),
+            now() + if t.tries == 0 { 10 } else { 45 },
+        )
+        .await?;
+    } else {
+        match t.pool {
+            Pool::Grade => reduce = marking::dead(&mut tx, &j, t, &message).await?,
+            Pool::Reduce => {
+                t.status(&mut tx, "dead", Some(&message), 0).await?;
+                // All per-question marks have committed already. Leave them
+                // available for the teacher to verify and recalculate.
+                sqlx::query("UPDATE attempts SET state='review',version=version+1,calculation=NULL,
+                    grading_warning=concat_ws(E'\n',grading_warning,$1),error=NULL WHERE id=$2 AND state='queued'")
+                    .bind(format!("汇总未完成，请核对分项并重新核算。{message}")).bind(&j.target).execute(&mut *tx).await?;
+                marking::finish(&mut tx, &j).await?;
+            }
+            Pool::Prep => {
+                sqlx::query("UPDATE attempts SET state='failed',error=$1,version=version+1 WHERE id=$2 AND state='queued'")
+                    .bind(message).bind(&j.target).execute(&mut *tx).await?;
+                done(&mut tx, j.seq).await?;
+            }
+            Pool::Parse => {
+                t.status(&mut tx, "dead", Some(&message), 0).await?;
+                let message = if j.figures_only {
+                    format!("配图校对 · {message}。原草稿和配图没有改动。")
+                } else if let Some(previous) = &j.previous_draft {
+                    sqlx::query("UPDATE exams SET settings=$1,paper_source=$2,key_source=$3,prompt_revision=$4 WHERE id=$5 AND state='analyzing'")
+                        .bind(Data(&previous["settings"])).bind(previous["paper"].as_str())
+                        .bind(previous["key"].as_str()).bind(previous["prompt"].as_i64())
+                        .bind(&j.exam).execute(&mut *tx).await?;
+                    sqlx::query(
+                        "DELETE FROM documents WHERE exam=$1 AND slot IN ('new-paper','new-key')",
+                    )
+                    .bind(&j.exam)
+                    .execute(&mut *tx)
+                    .await?;
+                    format!(
+                        "试卷解析 · {message}。已恢复上次保存的草稿和材料，请重新填写修改内容后重试。"
+                    )
+                } else {
+                    format!("试卷解析 · {message}")
+                };
+                sqlx::query("UPDATE exams SET state=$1,error=$2,version=version+1 WHERE id=$3 AND state='analyzing'")
+                    .bind(if j.figures_only {"draft"} else {"failed"}).bind(message).bind(&j.exam).execute(&mut *tx).await?;
+                done(&mut tx, j.seq).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    if reduce {
+        s.pools.notify(Pool::Reduce);
+    }
+    Ok(())
+}
+
 async fn done(c: &mut PgConnection, seq: i64) -> Result<()> {
     sqlx::query("DELETE FROM jobs WHERE seq=$1")
         .bind(seq)
@@ -165,7 +262,7 @@ async fn source(s: &App, j: &Job, slot: &str) -> Result<Vec<u8>> {
     .fetch_one(&s.db)
     .await?)
 }
-async fn analyze(s: &App, j: &Job) -> Result<()> {
+async fn analyze(s: &App, j: &Job, t: &Ticket) -> Result<()> {
     let raw = source(s, j, "paper").await?;
     let previous = if j.figures_only {
         Some(questions(&mut *s.db.acquire().await?, &j.exam).await?)
@@ -184,25 +281,64 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     let run = agent::Run::start(s, &e, j.seq, &raw, &key_raw, system).await?;
     run.progress("render", "读取试卷、识别文字和图形区域", 0, 1)
         .await?;
-    let (paper, tsv) = papers::render(s, &raw)
-        .await
-        .map_err(|e| e.context("试卷 PDF"))?;
+    let render_key = async {
+        if j.figures_only {
+            return Ok((vec![], String::new()));
+        }
+        papers::answer_key(s, &key_raw)
+            .await
+            .map_err(|e| e.context("答案 PDF"))
+    };
+    let (paper, key) = tokio::join!(papers::render(s, &raw), render_key);
+    drop(key_raw);
+    let (paper, tsv) = paper.map_err(|e| e.context("试卷 PDF"))?;
+    let (key, key_tsv) = key?;
 
-    let (paper, layout, tsv) = tokio::task::spawn_blocking(move || {
+    let (paper, mut layout, tsv) = tokio::task::spawn_blocking(move || {
         layout::detect(&paper, &tsv).map(|layout| (paper, layout, tsv))
     })
     .await
     .map_err(|_| Error::unavailable("分析试卷版面时中断"))??;
+    let online = async {
+        if !s.vault.demo
+            && let Some(provider) = s.vault.layout(&s.db, None, Some(&run)).await?
+        {
+            return run.online(&provider, &paper).await;
+        }
+        Ok(vec![])
+    };
+    let (cloud, vectors) = tokio::join!(online, papers::vectors(s, &raw, paper.len()));
+    let cloud = cloud?;
+    // Drop raw OCR and vector observations before the longer model stages.
+    // Matching dense pages can also take longer than a Tokio poll budget.
+    let mut layout = {
+        let _slot = queue::permit().await;
+        tokio::task::spawn_blocking(move || {
+            layout.prose.extend(
+                cloud
+                    .iter()
+                    .filter(|b| {
+                        b.kind == layout_api::ElementKind::Text
+                            && b.text.as_ref().is_none_or(|s| s.chars().count() > 4)
+                    })
+                    .map(|b| layout::Region {
+                        page: b.page,
+                        rect: b.rect,
+                    }),
+            );
+            layout.fuse(&cloud, &vectors);
+            layout
+        })
+        .await
+        .map_err(|_| Error::unavailable("合并试卷版面时中断"))?
+    };
     let model = s.vault.analysis(&s.db).await?;
+    let mut verify_key = vec![];
     let mut qs = if let Some(saved) = previous {
-        drop(key_raw);
         saved
     } else {
-        let (key, key_tsv) = papers::answer_key(s, &key_raw)
-            .await
-            .map_err(|e| e.context("答案 PDF"))?;
-        drop(key_raw);
         let page_counts = (paper.len(), key.len());
+        layout.key_text = layout::drafts(&key_tsv, key.len());
         let catalog = tokio::task::spawn_blocking(move || {
             printed::Catalog::detect(&tsv, &key_tsv, page_counts)
         })
@@ -218,6 +354,9 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
             layout: &layout,
         };
         let mut parsed = run.process(model.as_ref(), input).await?;
+        if model.planner().is_some() {
+            verify_key = key;
+        }
         feedback::separate(&mut parsed);
         parsed
     };
@@ -237,8 +376,14 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     run.progress("validate", "核对题号、公式、配图、选项和分值", 0, 1)
         .await?;
     layout::reconcile(&mut qs, &layout, paper.len())?;
-    let (qs, assets) = papers::crop_assets(s, &raw, &paper, qs).await?;
+    let (mut qs, assets) = papers::crop_assets(s, &raw, &paper, qs).await?;
     drop(raw);
+    if let Some(m) = model.planner()
+        && !j.figures_only
+        && qs.iter().any(|q| q.uncertain)
+    {
+        run.verify(m, &mut qs, &paper, &verify_key).await?;
+    }
     validate_questions(&qs)?;
     let uncertain = qs
         .iter()
@@ -285,6 +430,7 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
         validate_publication(&qs)?
     }
     let mut tx = write(s).await?;
+    queue::fence(&mut tx).await?;
     if j.previous_draft.is_some() {
         sqlx::query("WITH moved AS (DELETE FROM documents WHERE exam=$1 AND slot IN ('new-paper','new-key') RETURNING exam,slot,pdf) INSERT INTO documents SELECT exam,substr(slot,5),pdf FROM moved ON CONFLICT(exam,slot) DO UPDATE SET pdf=excluded.pdf")
           .bind(&j.exam).execute(&mut *tx).await?;
@@ -304,6 +450,7 @@ async fn analyze(s: &App, j: &Job) -> Result<()> {
     .bind(&j.exam)
     .execute(&mut *tx)
     .await?;
+    t.status(&mut tx, "done", None, 0).await?;
     done(&mut tx, j.seq).await?;
     tx.commit().await?;
     Ok(())
@@ -342,105 +489,4 @@ async fn validate_scale(s: &App, settings: &Settings, questions: &[Question]) ->
             settings.max(questions)
         ),
     )
-}
-async fn grade(s: &App, j: &Job) -> Result<()> {
-    let qs = questions(&mut *s.db.acquire().await?, &j.exam).await?;
-    let a = attempt(&mut *s.db.acquire().await?, &j.target).await?;
-    let sheet = if a.has_sheet {
-        pages(s, j, &j.target).await?
-    } else {
-        vec![]
-    };
-    let e = exam(&mut *s.db.acquire().await?, &j.exam).await?;
-    let run = grading::Run::start(&s.db, &j.exam, &j.target, j.seq, &qs, &sheet).await?;
-    run.progress("prepare", "校验答卷和评分规则", 0, 1).await?;
-    let read_paper = a.reads_paper();
-    let mut answers = a.answers.0;
-    let written = qs.iter().filter(|q| q.written()).count();
-    // Cache recognition separately so grading retries cannot change the scan.
-    if read_paper && a.objective.is_none() {
-        let mut warning = None;
-        let mut record = None;
-        answers = if written == qs.len() {
-            Answers::new()
-        } else {
-            let reader = s.vault.recognition(&s.db).await?;
-            let scan = run
-                .scan(reader.as_ref(), &qs, &sheet)
-                .await
-                .map_err(|e| e.context("识别客观题"))?;
-            warning = scan.warning;
-            record = Some(Data(scan.record));
-            scan.answers
-        };
-        check(
-            answers.len() == qs.len() - written,
-            "答题卡识别不完整，请核对后重试或手工登分",
-        )?;
-        let score = objective(&qs, &answers)?;
-        sqlx::query("UPDATE attempts SET scan_warning=$1,scan_record=$2,answers=$3,objective=$4,version=version+1 WHERE id=$5 AND state='queued'").bind(warning).bind(record).bind(Data(&answers)).bind(score).bind(&j.target).execute(&s.db).await?;
-    }
-    let mut grading_warning = a.grading_warning;
-    let marks = if let Some(marks) = a.proposed {
-        marks.0
-    } else if written > 0 {
-        if !a.has_sheet {
-            qs.iter()
-                .enumerate()
-                .filter(|(_, q)| q.written())
-                .map(|(i, _)| {
-                    (
-                        i as u32 + 1,
-                        Mark {
-                            points: 0.0,
-                            comment: "未在截止前上传主观题答题纸。".into(),
-                        },
-                    )
-                })
-                .collect()
-        } else {
-            let model = s.vault.grading(&s.db).await?;
-            let draft = run
-                .written(model.as_ref(), &qs, &sheet)
-                .await
-                .map_err(|e| e.context("主观题评分"))?;
-            grading_warning = draft.warning;
-            draft.marks
-        }
-    } else {
-        Marks::new()
-    };
-    subjective(&qs, &marks).map_err(|e| e.context("主观题评分"))?;
-    sqlx::query(
-        "UPDATE attempts SET proposed=$1,grading_warning=$2 WHERE id=$3 AND state='queued'",
-    )
-    .bind(Data(&marks))
-    .bind(grading_warning)
-    .bind(&j.target)
-    .execute(&s.db)
-    .await?;
-    let calculation = if e.settings.scaled() {
-        run.progress("calculate", "核对折算、分项合计和满分上限", 0, 1)
-            .await?;
-        let (_, _, rows) = breakdown(&qs, &answers, &marks)?;
-        Some(Data(
-            s.vault
-                .calculator(&s.db)
-                .await?
-                .calculate(&e.settings, &rows)
-                .await
-                .map_err(|e| e.context("成绩折算"))?,
-        ))
-    } else {
-        None
-    };
-    let mut tx = write(s).await?;
-    sqlx::query("UPDATE attempts SET calculation=$1,state='review',version=version+1,error=NULL WHERE id=$2 AND state='queued'").bind(calculation).bind(&j.target).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM grading_runs WHERE attempt=$1")
-        .bind(&j.target)
-        .execute(&mut *tx)
-        .await?;
-    done(&mut tx, j.seq).await?;
-    tx.commit().await?;
-    Ok(())
 }

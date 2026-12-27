@@ -123,6 +123,7 @@ pub async fn download(
 async fn run(tool: &str, args: &[&str], dir: &std::path::Path, seconds: u64) -> Result<Vec<u8>> {
     let mut cmd = Command::new(tool);
     cmd.args(args)
+        .env_remove("MINERU_API_KEY")
         .current_dir(dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -180,13 +181,56 @@ enum RenderMode {
 pub async fn answer_key(s: &App, bytes: &[u8]) -> Result<(Vec<Vec<u8>>, String)> {
     render_mode(s, bytes, RenderMode::Key).await
 }
-// TSV provides word rectangles only for local layout detection. Its raw text is
-// never sent to another service, and missing text on scanned sheets is normal.
+// The TSV also supplies bounded page text for the corresponding extraction.
 pub async fn render(s: &App, bytes: &[u8]) -> Result<(Vec<Vec<u8>>, String)> {
     render_mode(s, bytes, RenderMode::Paper).await
 }
+
+// SVG is optional. Some Poppler builds lack Cairo. Keep at most one bounded
+// SVG per render permit and return just the path geometry, never embedded data.
+pub async fn vectors(s: &App, bytes: &[u8], count: usize) -> Vec<layout::Region> {
+    let _permit = s.rendering.acquire().await.unwrap();
+    let Ok((dir, _)) = files(bytes).await else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for page in 1..=count {
+        let num = page.to_string();
+        let path = dir.path().join("page.svg");
+        if run(
+            "pdftocairo",
+            &["-svg", "-f", &num, "-l", &num, "doc.pdf", "page.svg"],
+            dir.path(),
+            12,
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|f| f.len() <= 8 * 1024 * 1024)
+            && let Ok(svg) = tokio::fs::read_to_string(&path).await
+            && let Ok(regions) =
+                tokio::task::spawn_blocking(move || vector::regions(&svg, page as u32)).await
+        {
+            out.extend(regions.into_iter().take(128));
+        }
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    out
+}
 async fn render_mode(s: &App, bytes: &[u8], mode: RenderMode) -> Result<(Vec<Vec<u8>>, String)> {
     let _permit = s.rendering.acquire().await.unwrap();
+    render_pdf(bytes, mode).await
+}
+/// Only for the standalone, single-page CLI probe.
+pub async fn sample_page() -> Result<Vec<u8>> {
+    let (mut pages, _) = render_pdf(&fixture::illustrated(), RenderMode::Sheet).await?;
+    pages.pop().ok_or_else(|| Error::bad("未能生成合成试卷页"))
+}
+async fn render_pdf(bytes: &[u8], mode: RenderMode) -> Result<(Vec<Vec<u8>>, String)> {
     let (dir, n) = files(bytes).await?;
     let path = dir.path().join("words.tsv");
     let mut words = if !matches!(mode, RenderMode::Sheet)
@@ -202,10 +246,11 @@ async fn render_mode(s: &App, bytes: &[u8], mode: RenderMode) -> Result<(Vec<Vec
             .await
             .is_ok_and(|v| v.len() <= 16 * 1024 * 1024)
     {
-        tokio::fs::read_to_string(path).await.unwrap_or_default()
+        tokio::fs::read_to_string(&path).await.unwrap_or_default()
     } else {
         String::new()
     };
+    let _ = tokio::fs::remove_file(path).await;
     // Embedded bitmaps are useful coordinate hints only. Read geometry, never
     // act on external links or keep the XML/embedded image data.
     if matches!(mode, RenderMode::Paper)
@@ -237,45 +282,57 @@ async fn render_mode(s: &App, bytes: &[u8], mode: RenderMode) -> Result<(Vec<Vec
             words.push('\n');
             words.push_str(line.split(" src=").next().unwrap_or_default());
         }
-        let _ = tokio::fs::remove_file(dir.path().join("geometry.xml")).await;
     }
-    run(
-        "pdftoppm",
-        &[
-            "-scale-to",
-            "1754",
-            "-jpeg",
-            "-jpegopt",
-            "quality=82",
-            "doc.pdf",
-            "page",
-        ],
-        dir.path(),
-        120,
-    )
-    .await?;
-    let mut paths = vec![];
-    let mut entries = tokio::fs::read_dir(dir.path()).await.map_err(storage)?;
-    while let Some(entry) = entries.next_entry().await.map_err(storage)? {
-        if entry.path().extension().is_some_and(|s| s == "jpg") {
-            paths.push(entry.path())
+    let _ = tokio::fs::remove_file(dir.path().join("geometry.xml")).await;
+    // The deploy tmpfs is shared by renderers. Consume and unlink a bounded
+    // batch before the next Poppler process, even on a 50-page scan.
+    let mut out = Vec::with_capacity(n);
+    let mut size = 0u64;
+    const BATCH: usize = 8;
+    for first in (1..=n).step_by(BATCH) {
+        let last = (first + BATCH - 1).min(n);
+        run(
+            "pdftoppm",
+            &[
+                "-f",
+                &first.to_string(),
+                "-l",
+                &last.to_string(),
+                "-scale-to",
+                "1754",
+                "-jpeg",
+                "-jpegopt",
+                "quality=82",
+                "doc.pdf",
+                "page",
+            ],
+            dir.path(),
+            120,
+        )
+        .await?;
+        let mut paths = Vec::new();
+        let mut entries = tokio::fs::read_dir(dir.path()).await.map_err(storage)?;
+        while let Some(entry) = entries.next_entry().await.map_err(storage)? {
+            let path = entry.path();
+            let Some(number) = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .and_then(|v| v.strip_prefix("page-"))
+                .and_then(|v| v.strip_suffix(".jpg"))
+                .and_then(|v| v.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            paths.push((number, path));
         }
-    }
-    paths.sort_by_key(|p| {
-        p.file_stem()
-            .and_then(|v| v.to_str())
-            .and_then(|v| v.strip_prefix("page-"))
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
-    });
-    check(paths.len() == n, PDF_ERROR)?;
-    let mut out = vec![];
-    let mut size = 0;
-    for path in paths {
-        let b = tokio::fs::read(path).await.map_err(storage)?;
-        size += b.len();
-        check(size <= 30 * 1024 * 1024, "图片总量过大，请压缩 PDF 后重试")?;
-        out.push(b)
+        paths.sort_unstable_by_key(|(i, _)| *i);
+        check(paths.iter().map(|(i, _)| *i).eq(first..=last), PDF_ERROR)?;
+        for (_, path) in paths {
+            size += tokio::fs::metadata(&path).await.map_err(storage)?.len();
+            check(size <= 30 * 1024 * 1024, "图片总量过大，请压缩 PDF 后重试")?;
+            out.push(tokio::fs::read(&path).await.map_err(storage)?);
+            tokio::fs::remove_file(&path).await.map_err(storage)?;
+        }
     }
     Ok((out, words))
 }

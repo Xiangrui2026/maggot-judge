@@ -24,12 +24,7 @@ impl Item<'_> {
         // For long responses transcribe every page and also show the grader the
         // originals most likely to contain ambiguous handwriting or diagrams.
         if pages.len() > 3 {
-            pages.sort_by_key(|p| {
-                (
-                    !p.uncertain,
-                    !p.summary.contains(['图', '表', '式', '箭', '构']),
-                )
-            });
+            pages.sort_by_key(|p| (!p.uncertain, !p.visual));
             pages.truncate(2);
         }
         let mut chosen = pages.iter().map(|p| p.page).collect::<Vec<_>>();

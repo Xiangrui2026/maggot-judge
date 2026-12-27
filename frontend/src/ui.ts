@@ -243,6 +243,8 @@ export interface AnalysisProgress {
     | 'prepare'
     | 'queued'
     | 'render'
+    | 'layout'
+    | 'verify'
     | 'outline'
     | 'answers'
     | 'match'
@@ -262,6 +264,14 @@ export interface AnalysisProgress {
   error?: string;
 }
 export interface Exam extends Summary {
+  matrix: {
+    number: number;
+    total: number;
+    done: number;
+    dead: number;
+    deadGraded?: number;
+    running: number;
+  }[];
   analysis?: AnalysisProgress;
   pageCount: number;
   promptRevision: number;
@@ -586,23 +596,42 @@ export class PdfViewer implements OnChanges, OnDestroy {
   pages = 0;
   scale = 1;
   private task?: import('pdfjs-dist').PDFDocumentLoadingTask;
+  private download?: AbortController;
   private render?: import('pdfjs-dist').RenderTask;
   private doc?: import('pdfjs-dist').PDFDocumentProxy;
   private token = 0;
+  private async release() {
+    this.download?.abort();
+    this.download = undefined;
+    this.render?.cancel();
+    this.render = undefined;
+    const task = this.task;
+    this.task = undefined;
+    this.doc = undefined;
+    await task?.destroy();
+  }
   async ngOnChanges(changes: SimpleChanges) {
+    if (!changes['src'] && this.download) return;
     if (!changes['src'] && this.doc) {
       await this.show(this.page);
       return;
     }
     const token = ++this.token;
     try {
-      await this.task?.destroy();
-      this.doc = undefined;
+      await this.release();
+      if (token !== this.token) return;
+      // The service sends the whole PDF. Own the abortable fetch so closing
+      // a preview never tears down a worker with a pending network reader.
+      this.download = new AbortController();
+      const response = await fetch(this.src, { signal: this.download.signal, cache: 'no-store' });
+      if (!response.ok) throw new Error('PDF 加载失败');
+      const data = await response.arrayBuffer();
+      if (token !== this.token) return;
       const lib = await import('pdfjs-dist');
       if (token !== this.token) return;
       lib.GlobalWorkerOptions.workerSrc = '/pdf/pdf.worker.min.mjs';
       this.task = lib.getDocument({
-        url: this.src,
+        data,
         cMapUrl: '/pdf/cmaps/',
         cMapPacked: true,
         standardFontDataUrl: '/pdf/fonts/',
@@ -610,12 +639,17 @@ export class PdfViewer implements OnChanges, OnDestroy {
         isOffscreenCanvasSupported: false,
         maxImageSize: 32_000_000,
       });
-      this.doc = await this.task.promise;
+      const doc = await this.task.promise;
       if (token !== this.token) return;
+      this.download = undefined;
+      this.doc = doc;
       this.pages = this.doc.numPages;
       await this.show(this.page);
     } catch {
-      if (token === this.token) this.state = '预览不可用，请下载 PDF 查看';
+      if (token === this.token) {
+        this.download = undefined;
+        this.state = '预览不可用，请下载 PDF 查看';
+      }
     }
   }
   jump(field: HTMLInputElement) {
@@ -653,7 +687,8 @@ export class PdfViewer implements OnChanges, OnDestroy {
   }
   ngOnDestroy() {
     this.token++;
-    this.render?.cancel();
-    void this.task?.destroy();
+    void this.release().catch(() => {
+      /* The preview has already closed. */
+    });
   }
 }

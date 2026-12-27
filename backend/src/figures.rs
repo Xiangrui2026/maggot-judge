@@ -4,7 +4,7 @@ use super::*;
 use axum::extract::Path;
 use db::*;
 use domain::Question;
-use image::{GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder};
+use image::{GenericImageView, ImageFormat, Pixel, codecs::jpeg::JpegEncoder};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json as Data;
 use std::collections::HashSet;
@@ -74,14 +74,20 @@ fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)
         .map_err(|_| Error::bad("试卷原页读取失败，请重新解析"))
 }
-fn clip(image: &image::DynamicImage, rect: Rect) -> Result<Vec<u8>> {
-    check(valid(rect), "请在原页范围内框选更大的区域")?;
+fn boundary(image: &image::DynamicImage, rect: Rect) -> [u32; 4] {
     let (w, h) = image.dimensions();
     let [x, y, r, b] = rect.map(u32::from);
-    let (left, top) = (x * w / 1000, y * h / 1000);
-    let width = (r * w).div_ceil(1000) - left;
-    let height = (b * h).div_ceil(1000) - top;
-    let cut = image.crop_imm(left, top, width, height);
+    [
+        x * w / 1000,
+        y * h / 1000,
+        (r * w).div_ceil(1000),
+        (b * h).div_ceil(1000),
+    ]
+}
+fn clip(image: &image::DynamicImage, rect: Rect) -> Result<Vec<u8>> {
+    check(valid(rect), "请在原页范围内框选更大的区域")?;
+    let [left, top, right, bottom] = boundary(image, rect);
+    let cut = image.crop_imm(left, top, right - left, bottom - top);
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 94)
         .encode_image(&cut)
@@ -105,6 +111,7 @@ pub(crate) fn crop_page(
 ) -> Result<()> {
     let mut total: usize = assets.iter().map(|(_, b)| b.len()).sum();
     let mut source = None;
+    let mut flagged = HashSet::new();
     for q in qs.iter_mut() {
         for f in &mut q.figures {
             if f.page as usize != i + 1 {
@@ -123,7 +130,18 @@ pub(crate) fn crop_page(
                 if source.is_none() {
                     source = Some(decode(bytes)?);
                 }
-                clip(source.as_ref().unwrap(), f.rect)?
+                let image = source.as_ref().unwrap();
+                // Sampling four narrow strips needs no second full-page buffer.
+                let bounds = boundary(image, f.rect).map(|p| p as usize);
+                let dark = |x: usize, y: usize| {
+                    x < image.width() as usize
+                        && y < image.height() as usize
+                        && image.get_pixel(x as u32, y as u32).to_luma()[0] < 165
+                };
+                if graphics::edge_strokes(bounds, dark).contains(&true) {
+                    flagged.insert(f.rect);
+                }
+                clip(image, f.rect)?
             };
             total += jpeg.len();
             check(
@@ -132,6 +150,15 @@ pub(crate) fn crop_page(
             )?;
             f.id = id();
             assets.push((f.clone(), jpeg));
+        }
+        if q.figures
+            .iter()
+            .any(|f| f.page as usize == i + 1 && flagged.contains(&f.rect))
+        {
+            placement::add_warning(
+                q,
+                "高清裁图边缘仍有连续笔画，请核对坐标轴、标记和图注是否完整。",
+            );
         }
     }
     Ok(())

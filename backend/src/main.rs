@@ -15,14 +15,18 @@ mod fixture;
 mod grading;
 mod graphics;
 mod layout;
+mod layout_api;
+mod limits;
 mod origins;
 mod papers;
 mod placement;
 mod printed;
 mod progress;
 mod prompts;
+mod queue;
 mod rich;
 mod vault;
+mod vector;
 mod worker;
 
 use auth::User;
@@ -63,6 +67,7 @@ struct Service {
     client: reqwest::Client,
     flows: std::sync::Mutex<auth::Flows>,
     rendering: tokio::sync::Semaphore,
+    pools: queue::Pools,
 }
 type App = Arc<Service>;
 
@@ -152,6 +157,10 @@ fn router(s: App) -> Router {
         .route("/api/exams/{id}/realign", post(exams::realign))
         .route("/api/exams/{id}/manage", get(exams::manage))
         .route("/api/exams/{id}/progress", get(progress::events))
+        .route(
+            "/api/exams/{id}/questions/{number}/regrade",
+            post(worker::regrade),
+        )
         .route("/api/exams/{id}/start", post(attempts::start))
         .route("/api/exams/{id}/results", get(attempts::results))
         .route("/api/exams/{id}/import", upload(post(attempts::import)))
@@ -181,6 +190,13 @@ async fn pg(key: &str) -> anyhow::Result<PgPool> {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // No DB, IAM login, uploaded paper or other model is needed for this probe.
+    if env::args().nth(1).as_deref() == Some("--mineru-smoke") {
+        let model = env::args().nth(2).unwrap_or_else(|| "vlm".to_owned());
+        return layout_api::smoke(model)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message));
+    }
     let dev = cfg!(debug_assertions) && env::var("JUDGE_DEV").as_deref() == Ok("1");
     let origin = env::var("JUDGE_ORIGIN").unwrap_or_else(|_| {
         if dev {
@@ -261,6 +277,7 @@ async fn main() -> anyhow::Result<()> {
         client,
         flows: Default::default(),
         rendering: tokio::sync::Semaphore::new(2),
+        pools: Default::default(),
     });
     if env::args().nth(1).as_deref() == Some("--ai-smoke") {
         let models = s

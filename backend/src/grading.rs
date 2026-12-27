@@ -16,14 +16,16 @@ pub struct Run<'a> {
     exam: &'a str,
     job: i64,
 }
-#[derive(Deserialize, Serialize, Debug)]
-struct Evidence {
-    number: u32,
-    page: usize,
-    #[serde(default)]
+#[derive(Clone, Deserialize, Serialize, Debug)]
+pub(crate) struct Evidence {
+    pub number: u32,
+    pub page: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     summary: String,
     #[serde(default)]
     uncertain: bool,
+    #[serde(default)]
+    visual: bool,
 }
 
 pub struct Draft {
@@ -31,9 +33,9 @@ pub struct Draft {
     pub warning: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
-struct Judgement {
-    mark: Mark,
-    note: Option<String>,
+pub(crate) struct Judgement {
+    pub mark: Mark,
+    pub note: Option<String>,
 }
 pub struct Scan {
     pub answers: Answers,
@@ -78,6 +80,14 @@ impl Resumable for Run<'_> {
     }
 }
 impl<'a> Run<'a> {
+    pub(crate) fn resume(db: &'a PgPool, exam: &'a str, target: &'a str, job: i64) -> Self {
+        Self {
+            db,
+            exam,
+            target,
+            job,
+        }
+    }
     pub async fn start(
         s: &'a PgPool,
         eid: &'a str,
@@ -94,8 +104,10 @@ impl<'a> Run<'a> {
             digest.update(p);
         }
         let mut tx = db::write_pool(s).await?;
+        queue::fence(&mut tx).await?;
         let profiles: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT task,profile FROM tasks WHERE task IN ('read','grade') ORDER BY task",
+            "SELECT task,concat_ws('/',profile,p.updated,p.thinking::text)
+            FROM tasks LEFT JOIN profiles p ON p.id=profile WHERE task IN ('read','grade','grade_fast','grade_strong') ORDER BY task",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -122,6 +134,35 @@ impl<'a> Run<'a> {
 }
 
 impl Run<'_> {
+    pub async fn judge_one(
+        &self,
+        model: &dyn DocumentModel,
+        n: u32,
+        q: &Question,
+        refs: &[Evidence],
+        sheet: &Pages,
+    ) -> Result<Judgement> {
+        check(
+            refs.iter().all(|r| {
+                r.number == n
+                    && (1..=sheet.len()).contains(&r.page)
+                    && !sheet[r.page - 1].is_empty()
+            }),
+            "作答证据对应页缺失",
+        )?;
+        self.judge(
+            model,
+            &marking::Item {
+                number: n,
+                item: q,
+                sheet,
+                refs,
+                index: 0,
+                total: 1,
+            },
+        )
+        .await
+    }
     pub async fn written(
         &self,
         m: &dyn DocumentModel,
@@ -133,26 +174,38 @@ impl Run<'_> {
         let locations = self.locate(m, qs, sheet).await?;
         let mut marks = Marks::new();
         let mut warnings = Vec::new();
-        for (i, &n) in numbers.iter().enumerate() {
-            let k = format!("mark-{n}");
-            let result = if let Some(old) = self.load::<Judgement>(&k).await? {
-                old
-            } else {
-                let target = marking::Item {
-                    number: n,
-                    item: &qs[n as usize - 1],
-                    sheet,
-                    refs: locations.get(&n).map(Vec::as_slice).unwrap_or_default(),
-                    index: i,
-                    total: numbers.len(),
-                };
-                let result = self
-                    .judge(m, &target)
-                    .await
-                    .map_err(|e| e.context(&format!("第 {n} 题")))?;
-                self.save(&k, &result).await?;
-                result
-            };
+        let total = numbers.len();
+        let outcomes = checkpoint::parallel(
+            numbers.into_iter().enumerate().collect(),
+            queue::Pool::Grade.size(),
+            |(i, n)| {
+                let refs = locations.get(&n).map(Vec::as_slice).unwrap_or_default();
+                async move {
+                    let k = format!("mark-{n}");
+                    let result = if let Some(old) = self.load::<Judgement>(&k).await? {
+                        old
+                    } else {
+                        let target = marking::Item {
+                            number: n,
+                            item: &qs[n as usize - 1],
+                            sheet,
+                            refs,
+                            index: i,
+                            total,
+                        };
+                        let result = self
+                            .judge(m, &target)
+                            .await
+                            .map_err(|e| e.context(&format!("第 {n} 题")))?;
+                        self.save(&k, &result).await?;
+                        result
+                    };
+                    Ok((n, result))
+                }
+            },
+        )
+        .await?;
+        for (n, result) in outcomes {
             warnings.extend(result.note);
             marks.insert(n, result.mark);
         }

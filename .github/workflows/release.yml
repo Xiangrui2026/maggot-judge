@@ -34,6 +34,7 @@ jobs:
           touch deploy/service.env
           REVISION=test docker compose -f deploy/compose.yaml config --quiet
           psql postgresql://postgres:disposable-ci@localhost/postgres -v ON_ERROR_STOP=1 -f deploy/test.sql
+          psql -X "$TEST_DATABASE_URL" -f deploy/test-upgrade.sql
       - working-directory: backend
         run: |
           cargo +1.98.0 fmt --check
@@ -41,6 +42,7 @@ jobs:
           cargo +1.98.0 test --locked
           python3 -m pip install "psycopg[binary]>=3.2,<4"
           python3 ../deploy/test_migration.py
+          python3 -m unittest discover -s ../tools
           cargo +1.98.0 build --locked
       - working-directory: frontend
         run: |
@@ -94,7 +96,7 @@ jobs:
           export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
           git read-tree --empty
           echo "$GITHUB_SHA" > revision
-          echo postgres-v1 > storage
+          echo postgres-v2 > storage
           sha256sum judge web.tar.gz > checksums
           for f in judge web.tar.gz revision storage checksums; do
             git update-index --add --cacheinfo 100644,"$(git hash-object -w "$f")","$f"

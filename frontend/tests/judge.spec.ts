@@ -209,6 +209,47 @@ test('publish, sit, upload, recalculate, correct, release, and import', async ({
   await expect(page.getByText(/已有答卷，不会覆盖/)).toBeVisible();
   await student.reload();
   await expect(student.locator('.stats')).toContainText('50 / 50');
+  await page.goto(manage);
+  const matrix = page.locator('.question-progress');
+  await expect(matrix).toContainText('2/2 已完成');
+  const regrade = page.getByRole('button', { name: '重阅第 4 题' });
+  await expect(regrade).toBeEnabled();
+  const second = await page.context().newPage();
+  await second.goto(manage);
+  await second.getByRole('button', { name: '重阅第 4 题' }).click();
+  const otherRubric = second.getByLabel('本题评分标准');
+  await otherRubric.fill('另一个窗口尚未提交的标准');
+  await second.locator('.ant-modal input[type=checkbox]').check();
+  await regrade.click();
+  const submit = page.getByRole('button', { name: '确认重阅' });
+  const rubric = page.getByLabel('本题评分标准');
+  await rubric.fill('实验设计 30 分，控制变量 20 分，结论 10 分。');
+  await expect(submit).toBeDisabled();
+  await expect(page.locator('.ant-modal')).toContainText('1 份已登记成绩');
+  await page.locator('.ant-modal input[type=checkbox]').check();
+  await rubric.fill('实验设计 30 分，控制变量 20 分，结论 10 分。按原题号核对。');
+  await expect(submit).toBeDisabled();
+  await rubric.fill('实验设计 30 分，控制变量 20 分，结论 10 分。');
+  await page.locator('.ant-modal input[type=checkbox]').check();
+  await expect(submit).toBeEnabled();
+  await shot(page, 'regrade');
+  await submit.click();
+  await expect(page.getByText(/加入重阅队列，共 2 份答卷/)).toBeVisible();
+  await expect(page.getByRole('link', { name: '复核', exact: true })).toHaveCount(2);
+  await expect(matrix).toContainText('2/2 已完成');
+  const staleSubmit = second.getByRole('button', { name: '确认重阅' });
+  if (await staleSubmit.isEnabled()) await staleSubmit.click();
+  await expect(second.getByText(/试卷已在其他窗口更新/)).toBeVisible();
+  await expect(second.locator('.notice[role=alert]')).toHaveCount(0);
+  await expect(otherRubric).toHaveValue('另一个窗口尚未提交的标准');
+  await expect(staleSubmit).toBeDisabled();
+  await second.getByRole('button', { name: '载入最新评分标准' }).click();
+  await expect(otherRubric).toHaveValue('实验设计 30 分，控制变量 20 分，结论 10 分。');
+  await expect(staleSubmit).toBeDisabled();
+  await second.close();
+  await regrade.click();
+  await expect(rubric).toHaveValue('实验设计 30 分，控制变量 20 分，结论 10 分。');
+  await expect(submit).toBeDisabled();
   expect(errors).toEqual([]);
   await student.close();
 });
@@ -273,7 +314,7 @@ test('admin controls the versioned system prompt and isolated custom providers',
   await expect(page.locator('.endpoint')).toContainText('models.example.org/v1/chat/completions');
   const res = await page.request.get('/api/admin/models');
   expect(await res.text()).not.toContain(secret);
-  for (const select of await page.locator('.assign nz-select').all()) {
+  for (const select of (await page.locator('.assign nz-select').all()).slice(0, 4)) {
     await select.click();
     await page.locator('nz-option-item:visible').filter({ hasText: 'custom-vision' }).click();
   }
@@ -282,6 +323,39 @@ test('admin controls the versioned system prompt and isolated custom providers',
   await page.reload();
   await expect(page.locator('.assign nz-select-item').filter({ hasText: 'custom-vision' })).toHaveCount(4);
   await shot(page, 'custom-model');
+  await page.getByRole('button', { name: '添加 MinerU 密钥' }).click();
+  await expect(page.locator('.ant-modal')).toContainText('省略 Bearer');
+  await expect(page.locator('.ant-modal .thinking-level')).toHaveValue('vlm');
+  await expect(page.getByPlaceholder('服务商提供的模型标识')).toHaveCount(0);
+  const token = 'fake-layout-' + Date.now();
+  await page.getByPlaceholder('输入新密钥').fill(token);
+  await page.getByRole('button', { name: '加密保存', exact: true }).click();
+  await expect(page.locator('.ant-modal')).toHaveCount(0);
+  const layout = page.locator('nz-select[aria-label="试卷版面解析"]');
+  await expect(layout).toContainText('MinerU / vlm');
+  await layout.click();
+  await expect(page.locator('nz-option-item:visible').filter({ hasText: 'custom-vision' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '保存版面设置' }).click();
+  await expect(page.getByText('MinerU 版面解析已启用')).toBeVisible();
+  const strong = page.locator('.assign nz-select[aria-label="推导、实验与配图题"]');
+  await strong.click();
+  await expect(page.locator('nz-option-item:visible').filter({ hasText: 'MinerU' })).toHaveCount(0);
+  await page.locator('nz-option-item:visible').filter({ hasText: 'custom-vision' }).click();
+  await page.getByRole('button', { name: '保存分配' }).click();
+  await expect(page.getByText('任务模型已更新')).toBeVisible();
+  await page.reload();
+  await expect(layout).toContainText('MinerU / vlm');
+  await expect(strong).toContainText('custom-vision');
+  expect(await (await page.request.get('/api/admin/models')).text()).not.toContain(token);
+  await shot(page, 'layout-config');
+  await layout.hover();
+  await layout.locator('.ant-select-clear').click();
+  await page.getByRole('button', { name: '保存版面设置' }).click();
+  await expect(page.getByText('已切换为本地 PDF 提取')).toBeVisible();
+  await page.reload();
+  await expect(layout).toContainText('仅使用本地 PDF 提取');
+  await expect(strong).toContainText('custom-vision');
 });
 test('original art, teacher cropping, editable tables and private illustrated PDF', async ({
   page,
@@ -303,6 +377,19 @@ test('original art, teacher cropping, editable tables and private illustrated PD
   const gallery = page.locator('.editor .paper-figure');
   await expect(gallery).toHaveCount(3);
   await expect(gallery.first()).toHaveJSProperty('complete', true);
+  const event = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出校对标注' }).click();
+  const file = await event;
+  expect(file.suggestedFilename()).toBe('annotations.json');
+  const snapshot = JSON.parse(await (await import('node:fs/promises')).readFile(await file.path(), 'utf8'));
+  expect(Object.keys(snapshot).sort()).toEqual(['questions', 'version']);
+  expect(snapshot.questions).toHaveLength(4);
+  for (const q of snapshot.questions) {
+    expect(Object.keys(q).sort()).toEqual(['number', 'pictures', 'stem']);
+    expect(q.stem).toMatch(/^[a-f0-9]{64}$/);
+    for (const f of q.pictures) expect(Object.keys(f).sort()).toEqual(['field', 'page', 'rect']);
+  }
+  expect(snapshot.questions.flatMap((q: { pictures: unknown[] }) => q.pictures)).toHaveLength(3);
   await page.getByRole('button', { name: '重新校对配图' }).click();
   await page.locator('.ant-modal-footer .ant-btn-primary').last().click();
   await expect(page.getByText(/已重新校对配图/)).toBeVisible({ timeout: 40000 });
@@ -777,6 +864,10 @@ test('teacher sees live per-paper marking updates and teacher-only warnings', as
         JSON.stringify({
           state: 'published',
           version: 1,
+          matrix: [
+            { number: 4, total: 3, done: 2, dead: 1, running: 1 },
+            { number: 5, total: 3, done: 3, dead: 2, running: 0, deadGraded: 2 },
+          ],
           sheets: {
             s1: {
               stage: 'mark',
@@ -797,6 +888,11 @@ test('teacher sees live per-paper marking updates and teacher-only warnings', as
     })
   );
   await page.goto('/manage/streaming-grade');
+  await expect(page.locator('.question-progress')).toContainText('2/3 已完成');
+  await expect(page.locator('.question-progress')).toContainText('1 份暂记零分');
+  await expect(page.locator('.question-progress')).toContainText('2 份评分失败后已核定');
+  await expect(page.locator('.question-progress')).not.toContainText('2 份暂记零分');
+  await expect(page.getByRole('button', { name: '重阅第 4 题' })).toBeDisabled();
   const table = page.locator('tbody');
   await expect(table).toContainText('815 字节');
   await expect(table).toContainText('有作答需要核对');

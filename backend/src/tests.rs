@@ -25,6 +25,7 @@ impl Suite {
             client: reqwest::Client::new(),
             flows: Default::default(),
             rendering: tokio::sync::Semaphore::new(2),
+            pools: Default::default(),
         });
         Self { s, _tmp: dir }
     }
@@ -941,8 +942,17 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         }
     }
     let t = Suite::new().await;
-    let path = t.published(false, false).await;
-    let eid = path.strip_prefix("exams/").unwrap();
+    use queue::{Pool, QueueBackend};
+    let queue_exam = t.published(false, true).await;
+    let created = t
+        .post(
+            "teacher",
+            "exams",
+            json!({"meta":{"settings":settings(false)},"_files":["paper","key"]}),
+        )
+        .await;
+    let eid = created["id"].as_str().unwrap();
+    let ticket = t.s.db.claim(Pool::Parse).await.unwrap().unwrap();
     let exam = db::exam(&mut t.s.db.acquire().await.unwrap(), eid)
         .await
         .unwrap();
@@ -966,7 +976,6 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         calls: Default::default(),
         fragments: AtomicUsize::new(0),
     };
-    let queue_exam = t.published(false, true).await;
     let batch = t
         .post(
             "teacher",
@@ -974,10 +983,19 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
             json!({"meta":{"handle":"other@example.org"},"_files":["sheet"]}),
         )
         .await;
-    let run = agent::Run::start(&t.s, &exam, 110, b"Q", b"A", input.system)
-        .await
-        .unwrap();
-    let e = run.process(&model, input).await.unwrap_err();
+    let run = queue::scope(
+        &t.s,
+        &ticket,
+        agent::Run::start(&t.s, &exam, ticket.job, b"Q", b"A", input.system),
+    )
+    .await
+    .unwrap();
+    let (result, dispatched) = tokio::join!(
+        queue::scope(&t.s, &ticket, run.process(&model, input)),
+        worker::tick(&t.s)
+    );
+    assert!(dispatched.unwrap());
+    let e = result.unwrap_err();
     assert!(e.message.contains("限流") && e.message.contains("第 4"));
     let review = t
         .get(
@@ -990,14 +1008,42 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         .await
         .unwrap();
     assert_eq!(status["stage"], "extract");
-    assert_eq!(status["done"], 3);
+    assert!(status["done"].as_u64().unwrap() < 9);
     assert_eq!(status["total"], 9);
     assert_eq!(model.indexes.load(SeqCst), 11);
-    // Simulate a new job and a restarted process.
-    let resumed = agent::Run::start(&t.s, &exam, 111, b"Q", b"A", input.system)
+    // Simulate an interrupted worker after its siblings committed. Recover
+    // through the real lease/reaper path, then verify every part's status.
+    sqlx::query("UPDATE parse_jobs SET lease_until=0 WHERE job=$1 AND stage='paper'")
+        .bind(ticket.job)
+        .execute(&t.s.db)
         .await
         .unwrap();
-    let qs = resumed.process(&model, input).await.unwrap();
+    worker::reap(&t.s).await.unwrap();
+    sqlx::query("UPDATE parse_jobs SET due=0 WHERE job=$1 AND status='pending'")
+        .bind(ticket.job)
+        .execute(&t.s.db)
+        .await
+        .unwrap();
+    let next = t.s.db.claim(Pool::Parse).await.unwrap().unwrap();
+    assert_ne!(ticket.owner, next.owner);
+    let resumed = queue::scope(
+        &t.s,
+        &next,
+        agent::Run::start(&t.s, &exam, next.job, b"Q", b"A", input.system),
+    )
+    .await
+    .unwrap();
+    let qs = queue::scope(&t.s, &next, resumed.process(&model, input))
+        .await
+        .unwrap();
+    let outstanding: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM parse_jobs WHERE job=$1 AND stage<>'paper' AND status<>'done'",
+    )
+    .bind(next.job)
+    .fetch_one(&t.s.db)
+    .await
+    .unwrap();
+    assert_eq!(outstanding, 0);
     assert_eq!(qs.len(), 10);
     assert_eq!(qs[1].points, 8.);
     assert_eq!(qs[2].source_no, "2(1)");
@@ -1012,9 +1058,13 @@ async fn large_agent_splits_and_resumes_without_replaying_completed_pages() {
         assert_eq!(c.load(SeqCst), if matches!(i, 3 | 6) { 2 } else { 1 });
     }
     // A different answer key must never reuse old private notes.
-    let _ = agent::Run::start(&t.s, &exam, 112, b"Q", b"B", input.system)
-        .await
-        .unwrap();
+    let _ = queue::scope(
+        &t.s,
+        &next,
+        agent::Run::start(&t.s, &exam, next.job, b"Q", b"B", input.system),
+    )
+    .await
+    .unwrap();
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM analysis_parts WHERE exam=$1")
         .bind(eid)
         .fetch_one(&t.s.db)
@@ -1075,6 +1125,16 @@ async fn verified_placements_are_in_context_and_do_not_leak_keys() {
             assert!(!brief.contains("never-send-the-key"));
             assert!(!brief.contains("原卷第 1 页插图"));
             assert!(!brief.contains("do-not-send-asset-id"));
+            if field == "contact" {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].1.len(), 1);
+                assert_eq!(args["count"], 3);
+                let grid = image::load_from_memory(&groups[0].1[0]).unwrap();
+                assert_eq!(grid.width(), 3 * 576);
+                return Ok(json!({"ok":[3,1,2],"bad":[]}));
+            }
+            assert_eq!(field, "assignments");
+            assert_eq!(groups.len(), 1);
             let idx = |n, field: &str, find: &str| {
                 args["slots"]
                     .as_array()
@@ -1089,25 +1149,15 @@ async fn verified_placements_are_in_context_and_do_not_leak_keys() {
                     .as_u64()
                     .unwrap()
             };
-            let a = idx(1, "A", "triangle");
-            let b = idx(1, "B", "square");
             let table = idx(2, "text", "Input");
-            if field == "layout" {
-                assert_eq!(groups.len(), 1);
-                return Ok(json!({"regions":[
-                 {"slot":a,"side":"after","kind":"option","rect":[125,92,330,248],"alt":"triangle"},
-                 {"slot":a,"side":"after","kind":"option","rect":[616,102,799,245],"alt":"square"},
-                 {"slot":table,"side":"after","kind":"table","rect":[123,457,685,562],"alt":"数据表"},
-                 {"slot":table,"side":"before","kind":"chart","rect":[123,457,685,562],"alt":"duplicate"},
-                 {"slot":table,"side":"after","kind":"paragraph","rect":[320,2,880,45],"alt":"junk"},
-                 {"slot":a,"side":"after","kind":"option","rect":[0,0,1000,1000],"alt":"whole"}
-                ]}));
-            }
-            assert_eq!(field, "verdicts");
-            assert_eq!(groups[1].1.len(), 4);
-            Ok(
-                json!([{"id":1,"action":"keep"},{"id":2,"action":"adjust","slot":b,"side":"after","rect":[615,99,795,240]},{"id":3,"action":"keep"},{"id":4,"action":"drop"}]),
-            )
+            assert_eq!(args["boxes"].as_array().unwrap().len(), 3);
+            Ok(json!([
+                {"question":1,"slot":"option_A","boxes":[1],"action":"keep","kind":"option","alt":"triangle"},
+                {"question":1,"slot":"option_B","boxes":[2],"action":"keep","kind":"option","alt":"square"},
+                {"question":2,"slot":table,"boxes":[3],"action":"keep","kind":"table","alt":"数据表"},
+                {"question":2,"slot":table,"boxes":[99],"action":"keep","alt":"invalid"},
+                {"question":2,"slot":table,"boxes":[2,2],"action":"merge","alt":"duplicate"}
+            ]))
         }
     }
     let t = Suite::new().await;
@@ -1248,3 +1298,5 @@ async fn manual_key_check_is_required_for_a_draft_with_a_suggested_answer() {
     t.call("teacher", "PUT", &path, changes, 200).await;
     t.get("student", &path).await;
 }
+mod golden;
+mod parallel;

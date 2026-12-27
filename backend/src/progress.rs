@@ -42,11 +42,18 @@ pub async fn pulse(phase: &'static str, streamed: bool, bytes: usize) {
             }
         }
         Sink::Job(db, seq) => {
-            let _ = sqlx::query("UPDATE jobs SET pulse=$1 WHERE seq=$2")
-                .bind(Data(p))
-                .bind(seq)
-                .execute(&db)
-                .await;
+            // A late stream must not replace the status of the new owner.
+            if let Ok(mut tx) = db.begin().await
+                && queue::fence(&mut tx).await.is_ok()
+                && sqlx::query("UPDATE jobs SET pulse=$1 WHERE seq=$2")
+                    .bind(Data(p))
+                    .bind(seq)
+                    .execute(&mut *tx)
+                    .await
+                    .is_ok()
+            {
+                let _ = tx.commit().await;
+            }
         }
         Sink::Preview(sender) => {
             // A slow browser may skip a progress indicator, never the final value.
@@ -96,9 +103,13 @@ pub async fn preview(
 
 pub async fn sheets(c: &mut PgConnection, exam: &str) -> Result<Value> {
     let rows:Vec<(String,Data<Value>)>=sqlx::query_as(
-     "SELECT j.target,coalesce(g.progress,'{}')::jsonb || jsonb_build_object('tries',j.tries,'due',j.due,'pulse',j.pulse,
+     "SELECT j.target,coalesce(g.progress,'{}')::jsonb || jsonb_build_object(
+       'tries',greatest(j.tries,r.tries,q.tries),'due',greatest(j.due,r.due,q.due),'pulse',j.pulse,
        'updated',coalesce(g.updated,0),'saved',(SELECT count(*) FROM grading_parts k WHERE k.attempt=j.target))
       FROM jobs j LEFT JOIN grading_runs g ON g.attempt=j.target AND g.job=j.seq
+      LEFT JOIN reduce_jobs r ON r.attempt=j.target AND j.seq=r.job
+      LEFT JOIN LATERAL (SELECT max(tries) tries,min(due) due FROM question_jobs
+         WHERE job=j.seq AND status='pending' AND tries>0) q ON TRUE
       WHERE j.exam=$1 AND j.target<>j.exam ORDER BY j.seq")
       .bind(exam).fetch_all(c).await?;
     let mut out = json!({});
@@ -110,6 +121,40 @@ pub async fn sheets(c: &mut PgConnection, exam: &str) -> Result<Value> {
     }
     Ok(out)
 }
+/// An exam-wide count, including submitted sheets still being prepared.
+/// A pending rubric change masks the previous generation immediately.
+pub async fn matrix(c: &mut PgConnection, exam: &str) -> Result<Value> {
+    let rows: Vec<Data<Value>>=sqlx::query_scalar(
+        "WITH sheets AS (
+            SELECT a.id, a.state, j.seq, j.only_question
+            FROM attempts a LEFT JOIN jobs j ON j.target=a.id
+            WHERE a.exam=$1 AND a.has_sheet AND a.state IN ('queued','review','graded')
+        ), totals AS (
+            SELECT count(*) n,
+              count(*) FILTER(WHERE state <> 'queued' OR only_question IS NOT NULL) settled FROM sheets
+        ), reopened AS (
+            SELECT only_question, count(*) n FROM sheets
+            WHERE only_question IS NOT NULL AND state='queued' GROUP BY only_question
+        ), items AS (
+            SELECT q.question_no,
+              count(*) FILTER(WHERE a.state='queued' AND a.seq=q.job AND q.status IN ('done','dead')) finished,
+              count(*) FILTER(WHERE q.status='dead') dead,
+              count(*) FILTER(WHERE q.status='dead' AND a.state='graded') dead_graded,
+              count(*) FILTER(WHERE q.status='running') running
+            FROM question_jobs q JOIN sheets a ON a.id=q.attempt
+            WHERE q.exam=$1 AND (a.seq IS NULL OR a.seq=q.job OR a.only_question<>q.question_no)
+            GROUP BY q.question_no
+        )
+        SELECT jsonb_build_object('number',x.number,'total',t.n,
+           'done',t.settled-coalesce(r.n,0)+coalesce(i.finished,0),
+           'dead',coalesce(i.dead,0),'running',coalesce(i.running,0))
+           || CASE WHEN i.dead_graded>0 THEN jsonb_build_object('deadGraded',i.dead_graded) ELSE '{}'::jsonb END
+        FROM questions x CROSS JOIN totals t LEFT JOIN items i ON i.question_no=x.number
+        LEFT JOIN reopened r ON r.only_question=x.number
+        WHERE x.exam=$1 AND x.item->>'kind'='written' AND t.n>0 ORDER BY x.number")
+        .bind(exam).fetch_all(c).await?;
+    Ok(Value::Array(rows.into_iter().map(|v| v.0).collect()))
+}
 async fn snapshot(s: &App, eid: &str, teacher: &User) -> Result<Value> {
     let mut tx = s.db.begin().await?;
     let e = db::exam(&mut tx, eid).await?;
@@ -120,6 +165,7 @@ async fn snapshot(s: &App, eid: &str, teacher: &User) -> Result<Value> {
     }
     if e.state == "published" {
         data["sheets"] = sheets(&mut tx, eid).await?;
+        data["matrix"] = matrix(&mut tx, eid).await?;
     }
     Ok(data)
 }

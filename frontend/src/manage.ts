@@ -23,6 +23,7 @@ import { NzTabsModule } from 'ng-zorro-antd/tabs';
 import {
   Icon,
   Api,
+  Failure,
   Exam,
   Settings,
   Attempt,
@@ -35,6 +36,7 @@ import {
   PdfViewer,
 } from './ui';
 import { Editor } from './editor';
+import { exportAnnotations } from './golden';
 type Slot = 'paper' | 'key';
 interface Render {
   id: string;
@@ -93,9 +95,14 @@ export class Manage implements OnDestroy {
   error = '';
   loading = true;
   busy = false;
+  regradeNumber = 0;
+  private regradeVersion = 0;
+  nextRubric = '';
+  confirmGraded = false;
   gone = false;
   timer = 0;
   private events?: EventSource;
+  private loadSequence = 0;
   preview: Slot | null = null;
   renders: Render[] = [];
   shikuError = '';
@@ -145,6 +152,8 @@ export class Manage implements OnDestroy {
     'evidence-check': '复查未匹配作答',
     transcribe: '转录跨页作答',
     render: '读取原始材料',
+    layout: '识别试卷版面',
+    verify: '复查需核对的题目',
     outline: '建立试卷索引',
     answers: '定位参考答案',
     match: '匹配题号和答案',
@@ -246,16 +255,16 @@ export class Manage implements OnDestroy {
           version: number;
           analysis?: AnalysisProgress;
           sheets?: Record<string, AnalysisProgress>;
+          matrix?: Exam['matrix'];
         };
-        if (
-          this.exam.state !== p.state ||
-          (this.exam.state === 'analyzing' && this.exam.version !== p.version)
-        ) {
+        if (p.version < this.exam.version) return;
+        if (this.exam.state !== p.state || this.exam.version !== p.version) {
           this.stopEvents();
-          void this.load(true);
+          void this.load(this.exam.state !== 'published' || p.state !== 'published');
           return;
         }
         if (p.analysis) this.exam.analysis = p.analysis;
+        if (p.matrix) this.exam.matrix = p.matrix;
         if (p.sheets) {
           let finished = false;
           for (const row of this.exam.attempts) {
@@ -278,10 +287,13 @@ export class Manage implements OnDestroy {
       });
   }
   async load(first = false) {
+    const sequence = ++this.loadSequence;
     clearTimeout(this.timer);
     try {
       const e = await this.api.get<Exam>(this.url + '/manage');
-      if (this.gone) return;
+      e.matrix ??= [];
+      if (this.gone || sequence !== this.loadSequence) return;
+      const previousPosted = this.postedSheets;
       if (first || this.exam?.state === 'analyzing') {
         this.settings = structuredClone(e.settings);
         this.names = e.settings.invites.join('\n');
@@ -294,8 +306,18 @@ export class Manage implements OnDestroy {
               ? 1
               : 0;
       }
-      if (first || !this.exam || this.exam.state === 'analyzing') this.exam = e;
-      else this.exam.attempts = e.attempts;
+      if (
+        first ||
+        !this.exam ||
+        this.exam.state === 'analyzing' ||
+        (e.state === 'published' && e.version > this.exam.version)
+      )
+        this.exam = e;
+      else {
+        this.exam.attempts = e.attempts;
+        this.exam.matrix = e.matrix;
+      }
+      if (this.staleRubric || previousPosted !== this.postedSheets) this.confirmGraded = false;
       this.error = '';
       if (e.state === 'analyzing' || (e.state === 'published' && this.tab >= 2))
         this.timer = window.setTimeout(
@@ -304,6 +326,7 @@ export class Manage implements OnDestroy {
         );
       this.follow(e);
     } catch (e) {
+      if (this.gone || sequence !== this.loadSequence) return;
       this.error = this.api.message(e);
       if (
         !this.gone &&
@@ -311,8 +334,78 @@ export class Manage implements OnDestroy {
       )
         this.timer = window.setTimeout(() => this.load(), 6000);
     } finally {
-      this.loading = false;
-      if (!this.gone) this.changes.markForCheck();
+      if (!this.gone && sequence === this.loadSequence) {
+        this.loading = false;
+        this.changes.markForCheck();
+      }
+    }
+  }
+  async annotations() {
+    if (!this.exam) return;
+    try {
+      await exportAnnotations(this.exam.questions);
+      this.api.note('已导出配图位置与题号、题干摘要，不含原文、答案和考生信息。');
+    } catch (e) {
+      this.api.fail(e);
+    }
+  }
+  get gradingBusy() {
+    return this.exam?.attempts.some((a) => ['queued', 'failed'].includes(a.state)) ?? false;
+  }
+  get postedSheets() {
+    if (!this.rubricChanged) {
+      return this.exam?.matrix.find((q) => q.number === this.regradeNumber)?.deadGraded ?? 0;
+    }
+    return this.exam?.attempts.filter((a) => a.hasSheet && a.state === 'graded').length ?? 0;
+  }
+  get rubricChanged() {
+    return this.nextRubric.trim() !== this.exam?.questions[this.regradeNumber - 1]?.rubric.trim();
+  }
+  get staleRubric() {
+    return !!this.regradeNumber && this.regradeVersion !== this.exam?.version;
+  }
+  get retryable() {
+    return this.exam?.matrix.find((q) => q.number === this.regradeNumber)?.dead ?? 0;
+  }
+  openRegrade(n: number) {
+    this.regradeNumber = n;
+    this.regradeVersion = this.exam!.version;
+    this.nextRubric = this.exam!.questions[n - 1].rubric;
+    this.confirmGraded = false;
+  }
+  async regrade() {
+    const n = this.regradeNumber;
+    if (!n || !this.exam || this.busy || this.staleRubric || this.gradingBusy) return;
+    this.busy = true;
+    const rubric = this.nextRubric.trim();
+    try {
+      const result = await this.api.post<{ queued: number; version: number }>(
+        this.url + '/questions/' + n + '/regrade',
+        {
+          version: this.regradeVersion,
+          rubric,
+          confirmGraded: this.confirmGraded,
+          gradedCount: this.postedSheets,
+        }
+      );
+      if (result.version > this.exam.version) {
+        this.exam.version = result.version;
+        this.exam.questions[n - 1].rubric = rubric;
+      }
+      this.regradeNumber = 0;
+      this.api.note('第 ' + n + ' 题已加入重阅队列，共 ' + result.queued + ' 份答卷');
+      await this.load();
+    } catch (e) {
+      if (e instanceof Failure && e.status === 409) {
+        this.confirmGraded = false;
+        await this.load();
+        // The modal keeps the draft and explains how to load the new rubric.
+        // A separate page-reload alert here would tell the teacher to lose it.
+        if (this.staleRubric) return;
+      }
+      this.api.fail(e);
+    } finally {
+      this.busy = false;
     }
   }
   async shiku() {

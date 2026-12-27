@@ -56,6 +56,16 @@ def backup(admin, src, dest):
     return test
 
 
+def activate(pg):
+    """Run only after matching the v1 source and the restored archive."""
+    pg.execute("UPDATE migration_guard SET verified=true WHERE app=%s AND version=1", (KEY,))
+    if KEY == "judge":
+        pg.execute(migrate.SQL.with_name("002_parallel.sql").read_text(encoding="utf-8"))
+    migrate.require(pg.execute("SELECT version, verified FROM migration_guard WHERE app=%s",
+                               (KEY,)).fetchone() == (2 if KEY == "judge" else 1, True),
+                    "unexpected schema after verification")
+
+
 def grant(admin, pg, folder):
     password = secrets.token_hex(32)
     user = sql.Identifier(ROLE)
@@ -74,7 +84,8 @@ def grant(admin, pg, folder):
     with (folder / "database.env").open("x") as f:
         f.write(f"{ENV}=postgres://{ROLE}:{password}@app-db:5432/{DB}\n")
     with connect(DB, ROLE, password) as client:
-        migrate.require(client.execute("SELECT verified FROM migration_guard WHERE app=%s", (KEY,)).fetchone() == (True,),
+        migrate.require(client.execute("SELECT version, verified FROM migration_guard WHERE app=%s",
+                                       (KEY,)).fetchone() == (2 if KEY == "judge" else 1, True),
                         "role cannot read guard")
         migrate.require(client.execute("""SELECT NOT has_table_privilege('migration_guard','UPDATE')
             AND NOT has_schema_privilege('public','CREATE')
@@ -98,13 +109,16 @@ def stage(folder, production):
             restored = backup(admin, db, dest)
             with connect(restored) as test:
                 migrate.require(report == migrate.run(test, source), "restore differs")
+                if KEY == "judge":
+                    with test.transaction():
+                        activate(test)
             remove_trial(admin, restored)
             with dest.with_suffix(".json").open("x") as f:
                 json.dump(report, f, indent=2, sort_keys=True)
             if production:
                 with pg.transaction():
                     migrate.require(report == migrate.run(pg, source), "changed since verification")
-                    pg.execute("UPDATE migration_guard SET verified=true WHERE app=%s AND version=1", (KEY,))
+                    activate(pg)
                 grant(admin, pg, folder)
             print(KEY, "restore verified", flush=True)
         if not production:

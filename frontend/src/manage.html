@@ -237,11 +237,20 @@
           <b>共 {{ e.questions.length }} 道题 · {{ total(e.questions) }} 分</b
           ><span class="muted">{{
             locked
-              ? '已有考生参加，试题与评分规则已锁定。'
+              ? '已有考生参加，试题已锁定。可在答卷管理中修改单题评分标准并重阅。'
               : '请核对题干、选项、答案和分值，确保试题中没有泄露解答。'
           }}</span>
         </div>
         <div class="row wrap">
+          @if (e.questions.length) {
+            <button
+              nz-button
+              (click)="annotations()"
+              title="本地导出配图位置与题号、题干的哈希值，用于对比校对前后的结果。不含原文、答案和考生信息。"
+            >
+              <mj-i n="download" />导出校对标注
+            </button>
+          }
           @for (slot of slots; track slot) {
             <button nz-button (click)="preview = slot">
               <mj-i n="pdf" />{{ slot === 'paper' ? '试题原卷' : '参考答案' }}
@@ -350,6 +359,98 @@
       </section>
     }
     @if (tab === 2) {
+      @if (e.matrix.length) {
+        <section class="panel stack grading-matrix">
+          <div class="row between wrap">
+            <h2>主观题阅卷进度</h2>
+            <span class="muted small">{{
+              gradingBusy ? '阅卷结束并处理失败答卷后可单题重阅' : '按已提交的答题纸统计'
+            }}</span>
+          </div>
+          <div class="question-progress">
+            @for (q of e.matrix; track q.number) {
+              <div>
+                <b>第 {{ q.number }} 题</b>
+                <progress
+                  [attr.aria-label]="'第 ' + q.number + ' 题阅卷进度'"
+                  [value]="q.done"
+                  [max]="q.total"
+                ></progress>
+                <span>{{ q.done }}/{{ q.total }} 已完成</span>
+                <span class="small muted">
+                  @if (q.running) {
+                    <span>{{ q.running }} 份评阅中</span>
+                  }
+                  @if (q.dead > (q.deadGraded || 0)) {
+                    <span class="danger">{{ q.dead - (q.deadGraded || 0) }} 份暂记零分</span>
+                  }
+                  @if (q.deadGraded) {
+                    <span>{{ q.deadGraded }} 份评分失败后已核定</span>
+                  }
+                </span>
+                <button
+                  class="textbtn"
+                  [disabled]="busy || gradingBusy"
+                  (click)="openRegrade(q.number)"
+                  [attr.aria-label]="'重阅第 ' + q.number + ' 题'"
+                >
+                  单题重阅
+                </button>
+              </div>
+            }
+          </div>
+        </section>
+      }
+      <nz-modal
+        [nzVisible]="!!regradeNumber"
+        [nzTitle]="'重阅第 ' + regradeNumber + ' 题'"
+        nzOkText="确认重阅"
+        [nzOkLoading]="busy"
+        [nzMaskClosable]="false"
+        [nzOkDisabled]="
+          !nextRubric.trim() ||
+          gradingBusy ||
+          staleRubric ||
+          (!rubricChanged && !retryable) ||
+          (!!postedSheets && !confirmGraded)
+        "
+        (nzOnCancel)="regradeNumber = 0"
+        (nzOnOk)="regrade()"
+      >
+        <ng-container *nzModalContent>
+          <div class="stack">
+            <p>
+              修改评分标准后，系统将重阅所有已提交答题纸的这道题，保留其他题的核分并重新计算总分。重阅会消耗模型额度。
+            </p>
+            @if (staleRubric) {
+              <nz-alert
+                nzType="warning"
+                nzMessage="试卷已在其他窗口更新。当前输入已保留，请复制需要的内容，再载入最新评分标准。"
+              ></nz-alert>
+              <button nz-button type="button" (click)="openRegrade(regradeNumber)">载入最新评分标准</button>
+            }
+            <label
+              >本题评分标准
+              <textarea
+                nz-input
+                rows="8"
+                aria-label="本题评分标准"
+                [(ngModel)]="nextRubric"
+                (ngModelChange)="confirmGraded = false"
+              ></textarea>
+            </label>
+            @if (retryable && !rubricChanged) {
+              <p class="note">评分标准未改动，仅重试本题自动评分失败的 {{ retryable }} 份答卷。</p>
+            }
+            @if (postedSheets && !staleRubric) {
+              <label class="note"
+                ><input type="checkbox" [(ngModel)]="confirmGraded" /> 我确认暂时撤回受影响的
+                {{ postedSheets }} 份已登记成绩，重新复核后再发布。历史记录保留。
+              </label>
+            }
+          </div>
+        </ng-container>
+      </nz-modal>
       <section class="panel stack">
         <div class="stats">
           <div>

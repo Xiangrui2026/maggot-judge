@@ -150,12 +150,25 @@ pub async fn set_questions(c: &mut PgConnection, exam: &str, qs: &[Question]) ->
     Ok(())
 }
 pub async fn enqueue(c: &mut PgConnection, exam: &str, target: &str) -> Result<()> {
-    sqlx::query("INSERT INTO jobs(exam,target) VALUES($1,$2)")
-        .bind(exam)
-        .bind(target)
-        .execute(&mut *c)
-        .await?;
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs(exam,target,priority) VALUES($1,$2,
+        CASE WHEN $1=$2 THEN 10 WHEN EXISTS (SELECT 1 FROM attempts WHERE id=$2 AND imported)
+        THEN 20 ELSE 50 END) RETURNING seq",
+    )
+    .bind(exam)
+    .bind(target)
+    .fetch_one(&mut *c)
+    .await?;
     if exam == target {
+        sqlx::query("DELETE FROM parse_jobs WHERE exam=$1")
+            .bind(exam)
+            .execute(&mut *c)
+            .await?;
+        sqlx::query("INSERT INTO parse_jobs(job,exam,stage,part_key) VALUES($1,$2,'paper','run')")
+            .bind(seq)
+            .bind(exam)
+            .execute(&mut *c)
+            .await?;
         prompts::pin(c, exam).await?;
     }
     Ok(())

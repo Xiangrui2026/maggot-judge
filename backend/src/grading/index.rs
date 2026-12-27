@@ -121,6 +121,15 @@ impl Run<'_> {
         qs: &[Question],
         pages: &Pages,
     ) -> Result<Scan> {
+        self.scan_with_check(m, m, qs, pages).await
+    }
+    pub async fn scan_with_check(
+        &self,
+        m: &dyn DocumentModel,
+        checker: &dyn DocumentModel,
+        qs: &[Question],
+        pages: &Pages,
+    ) -> Result<Scan> {
         check(!pages.is_empty(), "答题纸没有可读页面")?;
         let objective = marks_for(qs, false);
         let mut remaining = objective.clone();
@@ -137,7 +146,7 @@ impl Run<'_> {
             }).collect::<Vec<_>>();
             let mut results = self
                 .index(
-                    m,
+                    if stage == "read" { m } else { checker },
                     pages,
                     Index {
                         stage,
@@ -172,13 +181,23 @@ impl Run<'_> {
         }
         merge(qs, entries)
     }
-    pub(super) async fn locate(
+    pub(crate) async fn locate(
         &self,
         m: &dyn DocumentModel,
         qs: &[Question],
         pages: &Pages,
     ) -> Result<BTreeMap<u32, Vec<Evidence>>> {
-        let ids = marks_for(qs, true);
+        self.locate_for(m, qs, pages, None).await
+    }
+    pub(crate) async fn locate_for(
+        &self,
+        m: &dyn DocumentModel,
+        qs: &[Question],
+        pages: &Pages,
+        only: Option<u32>,
+    ) -> Result<BTreeMap<u32, Vec<Evidence>>> {
+        let mut ids = marks_for(qs, true);
+        ids.retain(|n| only.is_none_or(|v| v == *n));
         let mut out = BTreeMap::new();
         if pages.len() <= 2 {
             for n in ids {
@@ -190,6 +209,7 @@ impl Run<'_> {
                             page,
                             summary: String::new(),
                             uncertain: false,
+                            visual: false,
                         })
                         .collect(),
                 );
@@ -235,6 +255,9 @@ impl Run<'_> {
                 )
                 .await?;
             for mut r in rows {
+                // Keep the page-selection signal when the private hint is
+                // discarded after marking. Never rely on a model-set flag.
+                r.visual = r.summary.contains(['图', '表', '式', '箭', '构']);
                 if stage == "evidence-check" {
                     r.uncertain = true;
                 }

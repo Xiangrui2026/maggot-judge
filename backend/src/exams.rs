@@ -106,6 +106,7 @@ pub async fn manage(State(s): State<App>, u: User, Path(id): Path<String>) -> Re
     }
     out["questions"] = json!(qs);
     let progress = progress::sheets(&mut c, &id).await?;
+    out["matrix"] = progress::matrix(&mut c, &id).await?;
     out["attempts"] = rows
         .iter()
         .map(|a| {
@@ -146,6 +147,7 @@ pub async fn create(State(s): State<App>, u: User, form: Multipart) -> Reply {
     put_pdf(&mut tx, &id, "key", &key).await?;
     enqueue(&mut tx, &id, &id).await?;
     tx.commit().await?;
+    s.pools.notify(queue::Pool::Parse);
     Ok(Json(json!({"id":id})))
 }
 #[derive(Deserialize)]
@@ -303,6 +305,7 @@ pub async fn retry(
     sqlx::query("UPDATE exams SET state='analyzing',settings=$1,paper_source=$2,key_source=$3,error=NULL,version=version+1 WHERE id=$4")
  .bind(Data(v.settings)).bind(if files.contains_key("paper"){"上传的 PDF"}else{&e.paper_source}).bind(if files.contains_key("key"){"上传的 PDF"}else{&e.key_source}).bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
+    s.pools.notify(queue::Pool::Parse);
     Ok(Json(json!({"ok":true})))
 }
 pub async fn bank(State(s): State<App>, u: User) -> Reply {
@@ -401,5 +404,6 @@ pub async fn realign(
     sqlx::query("UPDATE exams SET state='analyzing',version=version+1,error=NULL, prompt_revision=$1 WHERE id=$2")
        .bind(e.prompt_revision).bind(&eid).execute(&mut *tx).await?;
     tx.commit().await?;
+    s.pools.notify(queue::Pool::Parse);
     Ok(Json(json!({"id":eid})))
 }

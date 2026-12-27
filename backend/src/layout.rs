@@ -1,16 +1,29 @@
 //! Keep the actual source pixels even when a model transcribes only the words.
-//! Mask PDF word boxes, then find connected regions of remaining ink. These
-//! hints catch vector drawings as well as photographs. Scans remain page images.
+//! Keep PDF words separately when masking ink. Short labels and captions are
+//! reattached to the nearest drawing after merging the independent detectors.
 use super::*;
 use domain::Question;
 use figures::{Rect, WHOLE, marker};
+use layout_api::{ElementKind, LayoutBox, Source};
 use serde::Serialize;
+mod fusion;
 
 #[derive(Debug, Serialize, Default)]
 pub struct Layout {
+    #[serde(skip)]
     pub regions: Vec<Region>,
+    #[serde(skip)]
     pub native: Vec<Region>,
     pub scans: Vec<u32>,
+    pub candidates: Vec<LayoutBox>,
+    #[serde(skip)]
+    labels: Vec<LayoutBox>,
+    #[serde(skip)]
+    pub prose: Vec<Region>,
+    #[serde(skip)]
+    pub draft_text: Vec<String>,
+    #[serde(skip)]
+    pub key_text: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Region {
@@ -22,7 +35,9 @@ pub struct Region {
 struct Text {
     width: f64,
     height: f64,
-    words: Vec<[f64; 4]>,
+    words: Vec<([f64; 4], String)>,
+    draft: String,
+    line: String,
 }
 fn parse(tsv: &str, count: usize) -> Vec<Text> {
     let mut pages = (0..count).map(|_| Text::default()).collect::<Vec<_>>();
@@ -44,11 +59,23 @@ fn parse(tsv: &str, count: usize) -> Vec<Text> {
         if fields[0] == "1" {
             t.width = xywh[2];
             t.height = xywh[3];
-        } else {
-            t.words.push(xywh);
+        } else if let Some(word) = fields.get(11) {
+            let word = word.trim();
+            if t.draft.len() < 16000 {
+                let id = fields[2..5].join("-");
+                if !t.draft.is_empty() {
+                    t.draft.push(if id == t.line { ' ' } else { '\n' });
+                }
+                t.line = id;
+                t.draft.extend(word.chars().take(1000));
+            }
+            t.words.push((xywh, word.chars().take(120).collect()));
         }
     }
     pages
+}
+pub fn drafts(tsv: &str, count: usize) -> Vec<String> {
+    parse(tsv, count).into_iter().map(|t| t.draft).collect()
 }
 pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
     let mut layout = Layout {
@@ -62,14 +89,46 @@ pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
             .into_luma8();
         let (w, h) = (image.width() as usize, image.height() as usize);
         let pixels = image.as_mut();
-        if text.width <= 0. || text.height <= 0. || text.words.is_empty() {
-            if pixels.iter().filter(|x| **x < 170).count() > w * h / 2000 {
-                layout.scans.push(page)
-            }
-            continue;
+        layout.draft_text.push(text.draft);
+        let scan = text.width <= 0. || text.height <= 0. || text.words.is_empty();
+        if scan && pixels.iter().filter(|x| **x < 170).count() > w * h / 2000 {
+            layout.scans.push(page)
         }
-        let (rx, ry) = (w as f64 / text.width, h as f64 / text.height);
-        for [x, y, dx, dy] in text.words {
+        let (rx, ry) = (
+            w as f64 / text.width.max(1.),
+            h as f64 / text.height.max(1.),
+        );
+        for ([x, y, dx, dy], word) in text.words {
+            if !scan && !word.is_empty() {
+                let norm = |n: f64| (n * 1000.).round().clamp(0., 1000.) as u16;
+                let rect = [
+                    norm(x / text.width),
+                    norm(y / text.height),
+                    norm((x + dx) / text.width),
+                    norm((y + dy) / text.height),
+                ];
+                let caption = word.starts_with(['图', '表']) && word.chars().count() <= 22;
+                if figures::valid(rect) && !caption && word.chars().count() > 4 {
+                    layout.prose.push(Region { page, rect });
+                } else if rect[0] < rect[2]
+                    && rect[1] < rect[3]
+                    && (caption || word.chars().count() <= 4)
+                {
+                    layout.labels.push(LayoutBox {
+                        page,
+                        id: 0,
+                        rect,
+                        source: Source::FallbackInk,
+                        confidence: 1.,
+                        kind: if caption {
+                            ElementKind::Caption
+                        } else {
+                            ElementKind::Text
+                        },
+                        text: Some(word),
+                    });
+                }
+            }
             let x0 = ((x * rx) as usize).saturating_sub(4).min(w);
             let y0 = ((y * ry) as usize).saturating_sub(4).min(h);
             let x1 = (((x + dx) * rx).ceil() as usize).saturating_add(4).min(w);
@@ -114,7 +173,11 @@ pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
                     }
                 }
             }
-            if x1 - x0 < 4 || y1 - y0 < 3 || ink < 100 {
+            if x1 - x0 < 4
+                || y1 - y0 < 3
+                || ink < 100
+                || scan && (y1 - y0 < 6 || x1 - x0 < 6 || (x1 - x0) > 8 * (y1 - y0))
+            {
                 continue;
             }
             if x1 - x0 > cols * 9 / 10 && y1 - y0 > rows * 9 / 10 {
@@ -136,6 +199,7 @@ pub fn detect(pages: &[Vec<u8>], tsv: &str) -> Result<Layout> {
             }
         }
     }
+    layout.fuse(&[], &[]);
     Ok(layout)
 }
 fn warn(q: &mut Question, why: &str) {
@@ -212,11 +276,7 @@ pub fn reconcile(qs: &mut [Question], _layout: &Layout, count: usize) -> Result<
                 }
             }
         }
-        if q.figures.is_empty()
-            && ["如图", "下图", "见图", "图示", "上图", "装置图", "结构简图"]
-                .iter()
-                .any(|s| raw.contains(s))
-        {
+        if q.figures.is_empty() && placement::mentions_picture(q) {
             warn(q, "题目提及图片，未能确认局部图，请对照原件核对。")
         }
         if !q.notice.trim().is_empty() {

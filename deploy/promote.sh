@@ -30,7 +30,7 @@ test -d channel.git || git init -q --bare channel.git
 repo=(git --git-dir=channel.git)
 head=$(timeout 35 git ls-remote --exit-code "$url" refs/heads/production | cut -f1)
 [[ $head =~ ^[0-9a-f]{40}$ ]]
-if [[ -z $stage && $head = "$(cat channel-head 2>/dev/null || true)" && $previous =~ ^[0-9a-f]{40}$ ]]; then
+if [[ -z $stage && $head = "$(cat channel-head 2>/dev/null || true)" && $previous =~ ^[0-9a-f]{40}$ && -f releases/$previous/postgres-v2 ]]; then
  if [[ -z $(REVISION="$previous" docker compose ps -q web) || -z $(REVISION="$previous" docker compose ps -q api) ]]; then
   REVISION="$previous" docker compose up --wait -d --pull never
  fi
@@ -42,7 +42,7 @@ export REVISION
 REVISION=$("${repo[@]}" show "$commit:revision")
 [[ $REVISION =~ ^[0-9a-f]{40}$ ]]
 [[ -z $stage || $REVISION == "$stage" ]]
-[[ $("${repo[@]}" show "$commit:storage") == postgres-v1 ]]
+[[ $("${repo[@]}" show "$commit:storage") == postgres-v2 ]]
 dir=releases/$REVISION
 install -d -m 0700 releases
 if [[ ! -d $dir ]]; then
@@ -60,14 +60,14 @@ if [[ -n $stage ]]; then
 fi
 if ! docker compose up --wait --wait-timeout 75 -d --pull never ||
  ! (check_web || { sleep 2; check_web; } || { sleep 4; check_web; }); then
- if [[ $previous =~ ^[0-9a-f]{40}$ && -f releases/$previous/postgres-v1 ]]; then
+ if [[ $previous =~ ^[0-9a-f]{40}$ && -f releases/$previous/postgres-v2 ]]; then
   REVISION="$previous" docker compose up --wait --wait-timeout 75 -d --pull never
  else
   echo "Cannot safely roll back this database. Leaving latest containers in place for retry." >&2
  fi
  exit 1
 fi
-touch "$dir/postgres-v1"
+touch "$dir/postgres-v2"
 if [[ $previous != "$REVISION" ]]; then echo "$previous" > previous; fi
 echo "$REVISION" > current.new
 mv current.new current

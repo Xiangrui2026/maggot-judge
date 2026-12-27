@@ -203,8 +203,9 @@ impl Question {
     pub fn public(&self) -> serde_json::Value {
         serde_json::json!({"source_no":self.source_no,"kind":self.kind,"text":self.text,"options":self.options,"points":self.points,"partial":self.partial,"page":self.page,"figures":self.figures})
     }
-    fn selection(&self, a: &[String]) -> bool {
+    pub(crate) fn selection(&self, a: &[String]) -> bool {
         !self.written()
+            && self.options.len() <= 12
             && (self.kind == Kind::Multi || a.len() <= 1)
             && a.iter().collect::<BTreeSet<_>>().len() == a.len()
             && a.iter().all(|s| {

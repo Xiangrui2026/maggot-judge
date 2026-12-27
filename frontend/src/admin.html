@@ -18,6 +18,66 @@
     <nz-alert nzShowIcon nzType="warning" nzMessage="本地模拟环境不使用真实模型，请勿录入真实密钥。" />
   }
   <section class="panel stack">
+    <div class="row between wrap">
+      <h2>MinerU 版面解析</h2>
+      <span class="badge" [attr.data-status]="c.tasks.layout ? '已发布' : '草稿'">{{
+        c.tasks.layout ? '已启用' : '仅本地提取'
+      }}</span>
+    </div>
+    @if (c.layoutUnavailable) {
+      <nz-alert
+        nzShowIcon
+        nzType="warning"
+        nzMessage="MINERU_API_KEY 缺失或格式无效，已退回本地版面提取。请检查服务器环境，或重新指定版面模型。"
+      />
+    }
+    <p class="muted small">
+      启用后，系统会将每张试题页以图片发送到 MinerU。参考答案和学生答卷不会发送给
+      MinerU。服务不可用时自动使用本地提取结果。
+    </p>
+    <div class="row wrap">
+      <nz-select
+        class="layout-profile"
+        aria-label="试卷版面解析"
+        nzPlaceHolder="仅使用本地 PDF 提取"
+        nzAllowClear
+        [nzDisabled]="savingLayout"
+        [(ngModel)]="layout"
+      >
+        @for (m of c.items; track m.id) {
+          @if (m.provider === 'mineru') {
+            <nz-option [nzLabel]="modelLabel(m)" [nzValue]="m.id" />
+          }
+        }
+      </nz-select>
+      @if (layoutMode) {
+        <button nz-button [disabled]="savingLayout || !!testing" (click)="addLayout()">
+          添加 MinerU 密钥
+        </button>
+      }
+      @if (layoutProfile; as m) {
+        @if (!m.environment) {
+          <button nz-button [disabled]="savingLayout || !!testing" (click)="edit(m)">替换 MinerU 密钥</button>
+        }
+        <button nz-button [disabled]="savingLayout || !!testing || c.demo" (click)="probe(m)">
+          测试 MinerU 连接
+        </button>
+      }
+    </div>
+    <div class="row between wrap">
+      <span class="muted small">测试连接会上传一张合成题页。清空选择并保存可停用，密钥仍保留。</span>
+      <button
+        nz-button
+        nzType="primary"
+        [nzLoading]="savingLayout"
+        [disabled]="!!testing || ((layout ?? null) === c.tasks.layout && !c.layoutUnavailable)"
+        (click)="saveLayout()"
+      >
+        保存版面设置
+      </button>
+    </div>
+  </section>
+  <section class="panel stack">
     <h2>可用模型</h2>
     <p class="muted small">
       思考强度调整后自动保存。较高强度可能增加耗时和费用。DeepSeek
@@ -45,34 +105,46 @@
             </td>
             <td>{{ m.model }}</td>
             <td>
-              <select
-                #level
-                class="thinking-level"
-                [attr.aria-label]="m.model + ' 思考强度'"
-                [disabled]="!!adjusting || !!testing || busy"
-                (change)="adjust(m, level)"
-              >
-                @for (l of levels; track l.value) {
-                  <option [value]="l.value" [selected]="m.thinking === l.value">{{ l.label }}</option>
-                }
-              </select>
+              @if (m.provider === 'mineru') {
+                版面解析
+              } @else {
+                <select
+                  #level
+                  class="thinking-level"
+                  [attr.aria-label]="m.model + ' 思考强度'"
+                  [disabled]="!!adjusting || !!testing || busy"
+                  (change)="adjust(m, level)"
+                >
+                  @for (l of levels; track l.value) {
+                    <option [value]="l.value" [selected]="m.thinking === l.value">{{ l.label }}</option>
+                  }
+                </select>
+              }
             </td>
-            <td><span class="badge" data-status="已发布">已配置</span></td>
-            <td>{{ stamp(m.updated, true) }}</td>
+            <td>
+              <span class="badge" data-status="已发布">{{ m.environment ? '环境变量' : '已配置' }}</span>
+            </td>
+            <td>{{ m.environment ? '随服务启动加载' : stamp(m.updated, true) }}</td>
             <td>
               <div class="row model-actions">
-                <button class="textbtn" [disabled]="!!testing || !!adjusting" (click)="probe(m)">
+                <button
+                  class="textbtn"
+                  [disabled]="!!testing || !!adjusting || (c.demo && m.provider === 'mineru')"
+                  (click)="probe(m)"
+                >
                   {{ testing === m.id ? '测试中…' : '测试连接' }}
                 </button>
-                <button class="textbtn" [disabled]="!!adjusting" (click)="edit(m)">替换密钥</button
-                ><button
-                  class="textbtn danger"
-                  nz-popconfirm
-                  nzPopconfirmTitle="删除此密钥？关联任务会停止使用该模型。"
-                  (nzOnConfirm)="remove(m)"
-                >
-                  删除
-                </button>
+                @if (!m.environment) {
+                  <button class="textbtn" [disabled]="!!adjusting" (click)="edit(m)">替换密钥</button
+                  ><button
+                    class="textbtn danger"
+                    nz-popconfirm
+                    nzPopconfirmTitle="删除此密钥？关联任务会停止使用该模型。"
+                    (nzOnConfirm)="remove(m)"
+                  >
+                    删除
+                  </button>
+                }
               </div>
             </td>
           </tr>
@@ -95,11 +167,14 @@
         <div>
           <span>{{ t.label }}</span><nz-select
             [attr.aria-label]="t.label"
-            nzPlaceHolder="选择模型"
+            [nzPlaceHolder]="t.fallback || '选择模型'"
+            [nzAllowClear]="!!t.fallback"
             [(ngModel)]="c.tasks[t.id]"
           >
             @for (m of c.items; track m.id) {
-              <nz-option [nzLabel]="modelLabel(m)" [nzValue]="m.id" />
+              @if (m.provider !== 'mineru') {
+                <nz-option [nzLabel]="modelLabel(m)" [nzValue]="m.id" />
+              }
             }
           </nz-select>
         </div>
@@ -189,7 +264,7 @@
             [(ngModel)]="provider"
             [nzDisabled]="editing"
             (ngModelChange)="
-              model = $event === 'deepseek' ? 'deepseek-flash' : '';
+              model = $event === 'deepseek' ? 'deepseek-flash' : $event === 'mineru' ? 'vlm' : '';
               endpoint = '';
               thinking = $event === 'deepseek' ? 'off' : 'default'
             "
@@ -197,7 +272,7 @@
               nzLabel="OpenAI"
               nzValue="openai" /><nz-option nzLabel="Anthropic" nzValue="anthropic" /><nz-option
               nzLabel="自定义 OpenAI 兼容接口"
-              nzValue="compatible"
+              nzValue="compatible" /><nz-option nzLabel="MinerU" nzValue="mineru"
           /></nz-select>
         </div>
         @if (provider === 'compatible') {
@@ -215,22 +290,32 @@
             Chat Completions 地址。请确认该服务可信，分配任务后会向其发送对应试卷或答卷。
           </div>
         }
-        <label
-          >模型名称<input
-            nz-input
-            [disabled]="editing"
-            [(ngModel)]="model"
-            placeholder="服务商提供的模型标识"
-            autocomplete="off"
-        /></label>
-        <label
-          >思考强度
-          <select class="thinking-level" [(ngModel)]="thinking">
-            @for (l of levels; track l.value) {
-              <option [value]="l.value">{{ l.label }}</option>
-            }
-          </select>
-        </label>
+        @if (provider === 'mineru') {
+          <label
+            >版面模型
+            <select class="thinking-level" [disabled]="editing" [(ngModel)]="model">
+              <option value="vlm">vlm</option>
+              <option value="pipeline">pipeline</option>
+            </select>
+          </label>
+        } @else {
+          <label
+            >模型名称<input
+              nz-input
+              [disabled]="editing"
+              [(ngModel)]="model"
+              placeholder="服务商提供的模型标识"
+              autocomplete="off"
+          /></label>
+          <label
+            >思考强度
+            <select class="thinking-level" [(ngModel)]="thinking">
+              @for (l of levels; track l.value) {
+                <option [value]="l.value">{{ l.label }}</option>
+              }
+            </select>
+          </label>
+        }
         <label
           >API Key<input
             nz-input
@@ -245,11 +330,17 @@
           <nz-alert nzType="error" [nzMessage]="error" />
         }
         <p class="muted small">
-          {{
-            provider === 'compatible'
-              ? '使用 Bearer 密钥，不跟随地址重定向。更换地址请添加新模型。'
-              : '密钥仅发送到对应服务商的官方接口。'
-          }}连接测试会发起一次简短的文本调用。
+          @if (provider === 'mineru') {
+            输入 MinerU 精准解析 API Token，省略 Bearer
+            前缀。测试连接会上传一页合成样卷并消耗解析额度。保存后请在「MinerU
+            版面解析」中确认并保存版面设置。
+          } @else {
+            {{
+              provider === 'compatible'
+                ? '使用 Bearer 密钥，不跟随地址重定向。更换地址请添加新模型。'
+                : '密钥仅发送到对应服务商的官方接口。'
+            }}连接测试会发起一次简短的文本调用。
+          }
         </p>
       </div></ng-container
     ></nz-modal

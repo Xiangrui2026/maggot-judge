@@ -37,7 +37,7 @@ pub fn bitmap(scan: bool) -> Vec<u8> {
         "{prefix}\nq 240 0 0 120 112 478 cm BI /W 16 /H 16 /CS /RGB /BPC 8 /F /AHx ID\n{pixels}>\nEI Q"
     ))
 }
-fn document(stream: &str) -> Vec<u8> {
+pub(crate) fn document(stream: &str) -> Vec<u8> {
     repeated(stream, 1)
 }
 // Each page has its own object so the page tree and the physical page indices
@@ -171,7 +171,14 @@ pub async fn smoke(s: &crate::App, models: [crate::ai::Vision; 4]) -> crate::Res
         "识别未通过",
     )?;
     println!("Recognition OK");
-    let marks = run.written(&grader, &q, &sheet).await?.marks;
+    let draft = run.written(&grader, &q, &sheet).await?;
+    if let Some(note) = draft.warning {
+        println!(
+            "Grading flagged for review ({count} notices)",
+            count = note.lines().count()
+        );
+    }
+    let marks = draft.marks;
     check(subjective(&q, &marks)? == 500, "评分未通过")?;
     println!("Grading OK");
     let settings=serde_json::from_value::<Settings>(serde_json::json!({
