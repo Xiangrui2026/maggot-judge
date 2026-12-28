@@ -444,8 +444,13 @@
             }
             @if (postedSheets && !staleRubric) {
               <label class="note"
-                ><input type="checkbox" [(ngModel)]="confirmGraded" /> 我确认暂时撤回受影响的
-                {{ postedSheets }} 份已登记成绩，重新复核后再发布。历史记录保留。
+                ><input
+                  type="checkbox"
+                  #consent
+                  [checked]="confirmGraded"
+                  (change)="confirmGraded = consent.checked"
+                />
+                我确认暂时撤回受影响的 {{ postedSheets }} 份已登记成绩，重新复核后再发布。历史记录保留。
               </label>
             }
           </div>

@@ -375,7 +375,15 @@ export class Manage implements OnDestroy {
   }
   async regrade() {
     const n = this.regradeNumber;
-    if (!n || !this.exam || this.busy || this.staleRubric || this.gradingBusy) return;
+    if (
+      !n ||
+      !this.exam ||
+      this.busy ||
+      this.staleRubric ||
+      this.gradingBusy ||
+      (this.postedSheets && !this.confirmGraded)
+    )
+      return;
     this.busy = true;
     const rubric = this.nextRubric.trim();
     try {
