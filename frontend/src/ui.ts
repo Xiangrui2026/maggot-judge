@@ -256,6 +256,8 @@ export interface AnalysisProgress {
   total: number;
   detail: string;
   saved: number;
+  extracted?: number;
+  planned?: number;
   tries: number;
   updated: number;
   started: number;

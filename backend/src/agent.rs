@@ -12,6 +12,7 @@ use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
 };
+mod fragments;
 mod validation;
 
 pub struct Run<'a> {
@@ -22,11 +23,24 @@ pub struct Run<'a> {
 pub async fn status(c: &mut PgConnection, eid: &str) -> Result<Value> {
     let progress:Option<Data<Value>>=sqlx::query_scalar(
         "SELECT r.progress::jsonb || jsonb_build_object('started',r.started,'updated',r.updated,'tries',coalesce(j.tries,0),
-         'due',coalesce(j.due,0),'pulse',j.pulse,'saved',(SELECT count(*) FROM analysis_parts WHERE exam=r.exam AND part NOT LIKE 'split-%'))
+         'due',coalesce(j.due,0),'pulse',j.pulse,'saved',parts.saved,
+         'extracted',parts.extracted,'planned',parts.planned)
          FROM analysis_runs r LEFT JOIN jobs j ON j.seq=r.job
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS saved,
+             coalesce(sum(CASE WHEN part ~ '^items-[0-9]+-[0-9]+$'
+               THEN split_part(part,'-',3)::int-split_part(part,'-',2)::int END),0) AS extracted,
+             coalesce(max(CASE WHEN part='plan' THEN json_array_length(value) END),0) AS planned
+           FROM analysis_parts WHERE exam=r.exam AND part NOT LIKE 'split-%'
+         ) parts
          WHERE r.exam=$1 AND NOT EXISTS(SELECT 1 FROM jobs WHERE target=r.exam AND seq<>r.job)")
         .bind(eid).fetch_optional(&mut *c).await?;
-    if let Some(p) = progress {
+    if let Some(mut p) = progress {
+        // Parallel page workers report their source index, not a completion count.
+        if p.0["stage"] == "extract" && p.0["planned"].as_u64().unwrap_or(0) > 0 {
+            p.0["done"] = p.0["extracted"].clone();
+            p.0["total"] = p.0["planned"].clone();
+        }
         return Ok(p.0);
     }
     let queue:Option<(i64,i64,i64)>=sqlx::query_as(
@@ -393,52 +407,6 @@ struct Extract<'a> {
     topics: &'a [Topic],
 }
 impl Run<'_> {
-    // Long solutions are reduced one page at a time before the final matching
-    // turn. Never ask a model to read the full answer book for an individual item.
-    async fn transcribe(
-        &self,
-        x: &Extract<'_>,
-        start: usize,
-        pages: &[usize],
-        answer: bool,
-    ) -> Result<Vec<Value>> {
-        let source = if answer { x.input.key } else { x.input.paper };
-        let book = if answer { "答案" } else { "试卷" };
-        let mut parts = Vec::new();
-        for &n in pages {
-            let id = format!("page-{start}-{book}-{n}");
-            if let Some(v) = self.load::<Value>(&id).await? {
-                parts.push(v);
-                continue;
-            }
-            let detail = format!(
-                "第 {} 题内容较长，单独摘取{book}第 {n} 页的公式、图表及续文",
-                start + 1
-            );
-            self.progress("extract", &detail, start, x.topics.len())
-                .await?;
-            let system = r#"只提取指定题目在这张原页上的片段。返回 {"fragment":"该题在此页的原文、题号、表格、公式、数值与必要图片位置"}，不要回答问题或猜测缺失内容。数学公式保留 LaTeX，化学反应式保留原条件和符号，表格按 Markdown 原样转写。试题的图片、结构式、复杂公式只标明原页号、所处段落和简短描述，不要估计坐标。答案页只提取该题的参考答案、关键推导和逐步赋分，禁止把答案当作试题图片。JSON 内的 LaTeX 反斜杠必须双写。"#;
-            let args = json!({"book":book,"page":n,"target":x.topics[start],"note":x.input.note});
-            let v = x
-                .agent
-                .step(
-                    system,
-                    &args.to_string(),
-                    &[(book, &source[n - 1..n])],
-                    "fragment",
-                )
-                .await
-                .map_err(|e| e.context(&detail))?;
-            let text = v
-                .as_str()
-                .filter(|t| !t.trim().is_empty() && t.len() <= 30000)
-                .ok_or_else(|| Error::batch("跨页片段未能完整转写").context(&detail))?;
-            let value = json!({"page":n,"fragment":text});
-            self.save(&id, &value).await?;
-            parts.push(value);
-        }
-        Ok(parts)
-    }
     async fn extract(
         &self,
         x: &Extract<'_>,
@@ -449,23 +417,20 @@ impl Run<'_> {
         let topics = &x.topics[start..end];
         let p = unique_pages(topics, false);
         let k = unique_pages(topics, true);
-        let mut paper_notes = vec![];
-        let mut answer_notes = vec![];
-        let paper: Cow<'_, Pages> = if p.len() > 3 || (reduce && p.len() > 1) {
-            paper_notes = self.transcribe(x, start, &p, false).await?;
-            Cow::Borrowed(&[])
+        let paper = if p.len() > 3 || (reduce && p.len() > 1) {
+            self.transcribe(x, start, &p, false, 5 - k.len().min(2))
+                .await?
         } else {
-            choose(x.input.paper, &p)
+            fragments::Evidence::direct(&p)
         };
-        let key: Cow<'_, Pages> =
-            if k.len() > 3 || (!k.is_empty() && reduce) || p.len() + k.len() > 5 {
-                answer_notes = self.transcribe(x, start, &k, true).await?;
-                Cow::Borrowed(&[])
-            } else {
-                choose(x.input.key, &k)
-            };
+        let key = if k.len() > 3 || (!k.is_empty() && reduce) || p.len() + k.len() > 5 {
+            self.transcribe(x, start, &k, true, 5 - paper.images.len())
+                .await?
+        } else {
+            fragments::Evidence::direct(&k)
+        };
         let system = format!(
-            "{}\n{}\n本次只负责指定题目。按 targets 中的顺序提取，顶层恰好返回 {} 项。混合题的客观小问（含 targets.objective_parts 提示和原卷上发现的其他独立选择或判断）放在所属题 embedded 中，在原文处标记位置，父题分值填写大题总分。只读目标，忽略其他题目。paper_pages、answer_pages 均为各自 PDF 的物理页码，图片按页码列表排序，返回 page、figures.page 必须使用试卷的绝对物理页码。若提供 fragments，则这些是原页已摘取的转录片段，按其绝对页码拼合。不得使用答案页裁图。跨页、表格、公式、结构式必须原位保留。数学公式写为 $...$ 或 $$...$$，化学式、反应式优先用 mhchem。复杂公式和结构式另附原图，原公式图注以“原公式”开头。若材料不足，标 uncertain 并在 notice 中说明，切勿把缺失内容编进题目。",
+            "{}\n{}\n本次只负责指定题目。按 targets 中的顺序提取，顶层恰好返回 {} 项。混合题的客观小问（含 targets.objective_parts 提示和原卷上发现的其他独立选择或判断）放在所属题 embedded 中，在原文处标记位置，父题分值填写大题总分。只读目标，忽略其他题目。paper_pages、answer_pages 是本题在各自 PDF 的全部物理页码，附图仅按 paper_image_pages、answer_image_pages 的绝对页码对应。合并图片与其他页的转写，逐一核对共享页的题号边界，不得混入相邻题目的内容。返回 page、figures.page 必须使用试卷的绝对物理页码。若提供 fragments，则这些是原页已摘取的转录片段，按其绝对页码拼合。不得使用答案页裁图。跨页、表格、公式、结构式必须原位保留。数学公式写为 $...$ 或 $$...$$，化学式、反应式优先用 mhchem。复杂公式和结构式另附原图，原公式图注以“原公式”开头。若材料不足，标 uncertain 并在 notice 中说明，切勿把缺失内容编进题目。",
             x.input.system,
             prompts::FORMAT,
             topics.len()
@@ -478,22 +443,34 @@ impl Run<'_> {
             .filter(|r| p.contains(&(r.page as usize)))
             .collect::<Vec<_>>();
         let mut data = json!({"targets":topics,"scoring_markdown":x.input.scoring,"teacher_note":x.input.note,"paper_pages":p,"answer_pages":k,
-          "paper_fragments":paper_notes,"answer_fragments":answer_notes,"layout_hints":hints,
+          "paper_fragments":paper.notes,"answer_fragments":key.notes,"layout_hints":hints,
+          "paper_image_pages":paper.images,"answer_image_pages":key.images,
           "draft_text":{"paper":draft_pages(&x.input.layout.draft_text,&p),"key":draft_pages(&x.input.layout.key_text,&k)}});
         if let Some(sections) = x.input.catalog.sections().get(start..end) {
             data["printed"]=Value::Array(sections.iter().enumerate().map(|(i,s)|
                 json!({"source_no":(start+i+1).to_string(),"choices":s.options(),"missing_key":s.missing()})
             ).collect());
         }
-        let mut pics = vec![];
-        let plabel = format!("试卷原页 {}，依次为", page_range(&p));
-        let klabel = format!("答案原页 {}，禁止取图，依次为", page_range(&k));
-        if !paper.is_empty() {
-            pics.push((plabel.as_str(), paper.as_ref()))
+        let paper_images = choose(x.input.paper, &paper.images);
+        let key_images = choose(x.input.key, &key.images);
+        // Share the five-image limit across both documents. Label each group
+        // separately so even noncontiguous pages keep their absolute numbers.
+        let mut groups = vec![];
+        for (book, numbers, images, note) in [
+            ("试卷", &paper.images, &paper_images, ""),
+            ("答案", &key.images, &key_images, "禁止取图，"),
+        ] {
+            for (pages, originals) in numbers.chunks(3).zip(images.chunks(3)) {
+                groups.push((
+                    format!("{book}原页 {}，{note}依次为", page_range(pages)),
+                    originals,
+                ));
+            }
         }
-        if !key.is_empty() {
-            pics.push((klabel.as_str(), key.as_ref()))
-        }
+        let pics = groups
+            .iter()
+            .map(|(label, pages)| (label.as_str(), *pages))
+            .collect::<Vec<_>>();
         let raw = x
             .agent
             .step(&system, &data.to_string(), &pics, "questions")
@@ -516,6 +493,9 @@ impl Run<'_> {
                 section.verify(start + index + 1, &mut group);
             }
             for q in &mut group {
+                for warning in paper.warnings.iter().chain(&key.warnings) {
+                    mark(q, warning);
+                }
                 if q.page.is_none_or(|n| !t.paper.contains(&(n as usize))) {
                     q.page = Some(t.paper[0] as u32);
                     if t.paper.len() > 1 {

@@ -170,6 +170,9 @@ impl Vision {
         if field == "contact" && body.get("contact").is_none() {
             body = json!({"contact":body});
         }
+        if field == "fragment" && body.get(field).is_none() {
+            return Err(Error::batch("模型未返回转写片段"));
+        }
         check(
             body.get(field).is_some(),
             &format!("模型响应缺少 {field} 字段，请检查系统提示词及接口兼容性"),

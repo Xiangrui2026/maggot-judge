@@ -724,7 +724,12 @@ test('teacher watches parsing progress, sees retry time and resumes a failed ste
   await width(page);
   await shot(page, 'processing-phone');
   state = 'failed';
+  Object.assign(exam.analysis, { extracted: 8, planned: 9, saved: 36 });
   await page.reload();
+  await expect(page.getByText('已提取 8 / 9 道原题', { exact: true })).toBeVisible();
+  await expect(page.getByText('共 0 道题 · 0 分')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '发布考试' })).toBeDisabled();
+  await width(page);
   await page.getByRole('button', { name: '继续解析' }).click();
   await expect(panel).toContainText('提取题目、图表与公式');
   expect(resumed).toEqual(1);

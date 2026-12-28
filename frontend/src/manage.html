@@ -188,12 +188,17 @@
       </div>
     </section>
   } @else {
+    @let partial = e.state === 'failed' && !e.questions.length && e.analysis?.planned ? e.analysis : null;
     @if (e.error) {
       <nz-alert
         [nzType]="e.state === 'failed' ? 'error' : 'warning'"
         nzShowIcon
         [nzMessage]="e.error"
-        nzDescription="可以修改评分说明、更换文件后重新解析，或手动核对并修改题目。"
+        [nzDescription]="
+          partial
+            ? '已保存的题目可以继续使用。请先从断点继续解析，无需重新上传原卷。'
+            : '可以修改评分说明、更换文件后重新解析，或手动核对并修改题目。'
+        "
       />
     }
     @if (!live) {
@@ -225,7 +230,7 @@
       [nzAnimated]="false"
       (nzSelectedIndexChange)="live && $event >= 2 && load()"
     >
-      <nz-tab [nzTitle]="'试题与评分 · ' + e.questions.length" />
+      <nz-tab [nzTitle]="partial ? '试题与评分 · 提取中断' : '试题与评分 · ' + e.questions.length" />
       <nz-tab nzTitle="考试设置" />
       @if (live) {
         <nz-tab [nzTitle]="'答卷管理 · ' + e.attempts.length" /><nz-tab nzTitle="成绩排名" />
@@ -234,12 +239,17 @@
     @if (tab === 0) {
       <div class="panel compact row between wrap">
         <div class="stack small">
-          <b>共 {{ e.questions.length }} 道题 · {{ total(e.questions) }} 分</b
-          ><span class="muted">{{
-            locked
-              ? '已有考生参加，试题已锁定。可在答卷管理中修改单题评分标准并重阅。'
-              : '请核对题干、选项、答案和分值，确保试题中没有泄露解答。'
-          }}</span>
+          @if (partial) {
+            <b>已提取 {{ partial.extracted }} / {{ partial.planned }} 道原题</b>
+            <span class="muted">整卷提取和校对完成后，将在这里显示可编辑的题目与总分。</span>
+          } @else {
+            <b>共 {{ e.questions.length }} 道题 · {{ total(e.questions) }} 分</b>
+            <span class="muted">{{
+              locked
+                ? '已有考生参加，试题已锁定。可在答卷管理中修改单题评分标准并重阅。'
+                : '请核对题干、选项、答案和分值，确保试题中没有泄露解答。'
+            }}</span>
+          }
         </div>
         <div class="row wrap">
           @if (e.questions.length) {
@@ -292,7 +302,13 @@
     }
     @if ((tab === 0 && !locked) || tab === 1) {
       <div class="editor-footer row wrap">
-        <span class="muted">{{ e.questions.length }} 道题 / {{ total(e.questions) }} 分</span>
+        @if (partial) {
+          <span class="muted"
+            >已提取 {{ partial.extracted }} / {{ partial.planned }} 道原题，尚未生成草稿</span
+          >
+        } @else {
+          <span class="muted">{{ e.questions.length }} 道题 / {{ total(e.questions) }} 分</span>
+        }
         @if (needsAnalysis) {
           <button nz-button nzType="primary" (click)="tab === 1 ? retry() : (tab = 1)" [nzLoading]="busy">
             {{ tab === 1 ? '重新解析' : '查看解析设置' }}
@@ -303,14 +319,14 @@
               <mj-i n="alert" [size]="15" /> 核实答案（{{ uncheckedKeys.length }}）
             </button>
           }
-          @if (!live) {
+          @if (!live && !partial) {
             <button nz-button [nzLoading]="busy" (click)="save(false)">保存草稿</button>
           }
           <button
             nz-button
             nzType="primary"
             [nzLoading]="busy"
-            [disabled]="!!uncheckedKeys.length"
+            [disabled]="!!uncheckedKeys.length || !e.questions.length"
             (click)="live ? save(true) : (action = 'publish')"
           >
             {{ live ? '保存修改' : '发布考试' }}
